@@ -4,6 +4,7 @@ A regime-aware market maker for Binance spot (BTCUSDT first). It earns the bid�
 
 Source of this plan: *ARES-XTS: Regime-Aware Crypto Market Maker — Design & Mathematics* (Nov 1, 2026). The full design lives in [docs/design.md](docs/design.md) once exported; this README carries the plan, the mathematics, the build phases and the current status of this repository.
 
+**Work by Enock Isaboke — Principal Software Engineer & Solutions Architect.**
 ---
 
 ## Contents
@@ -133,7 +134,7 @@ $$
 
 **Proof before money:** emission matches the formula to 10 decimals; recovery on 30,000 simulated intervals (σ within 15%, non-decreasing log-likelihood, causal filter names the true regime > 85% of the time); crash test on recorded cascades.
 
-**Implemented checks** (`strategy/tests/test_regime.py`): σ recovered within 5% and the transition matrix within 0.01; jump intensities within 20% and within 3 standard errors where jumps carry information; out-of-sample causal classification > 90% on unseen data; EM monotone, with non-convergence raised as a warning; log-space stability on ±10⁶ bps inputs and 200,000-interval series; separation (emission overlap, posterior confidence); multi-start agreement; the number of states chosen by out-of-sample likelihood; robustness to outliers, heavy-tailed noise and 40% exact-zero returns (a volatility floor stops a state collapsing onto zeros). Identifiability is measured, not assumed: standard errors from the observed information flag parameters the data cannot pin down — on realistic data the calm state's jump intensity is one of them.
+**Implemented checks** (`strategy/tests/test_regime.py`): σ recovered within 5% and the transition matrix within 0.01; jump intensities within 20% and within 3 standard errors where jumps carry information; out-of-sample causal classification > 90% on unseen data; EM monotone, with non-convergence raised as a warning; log-space stability on ±10⁶ bps inputs and 200,000-interval series; separation (emission overlap, posterior confidence); multi-start agreement; the number of states chosen by out-of-sample likelihood; a Dirichlet transition prior (one pseudo-count per transition, MAP-EM, monotone in the penalised objective) so a transition the training day never showed is not estimated as impossible — with maximum likelihood an exact zero stays zero forever and the live filter could never enter that regime; robustness to outliers, heavy-tailed noise and 40% exact-zero returns (a volatility floor stops a state collapsing onto zeros). Identifiability is measured, not assumed: standard errors from the observed information flag parameters the data cannot pin down — on realistic data the calm state's jump intensity is one of them.
 
 **Extensions, in order of expected value:**
 
@@ -640,7 +641,7 @@ The design document describes Phase 0 as already built in an earlier session, bu
 | Order book, multi-level features, portfolio, risk manager | C++ | Built, unit-tested |
 | Avellaneda–Stoikov with blending, entropy, cap, fee floor, pull | C++ + Python reference | Built, tested against the closed form; C++/Python equivalence test |
 | Hawkes online intensities and toxicity | C++ | Built, unit-tested |
-| Jump-diffusion HMM: exact Poisson emission, Baum–Welch (ECM), filters, simulator, standard errors, multi-start, state selection | Python | Built; 28 tests covering recovery, transitions, jump intensities, out-of-sample classification, stability, robustness |
+| Jump-diffusion HMM: exact Poisson emission, Baum–Welch (ECM), filters, simulator, standard errors, multi-start, state selection | Python | Built; 29 tests covering recovery, transitions, unseen-transition floor, jump intensities, out-of-sample classification, stability, robustness |
 | Multivariate Hawkes: simulation, likelihood, constrained fit, residuals | Python | Built; recovery and KS tests |
 | EVT: GPD fit, VaR, CVaR, Kupiec | Python | Built, tested |
 | Validation toolkit: walk-forward, bootstrap, DSR, PBO, Holm/BH, registry | Python | Built, tested |
