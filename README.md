@@ -1,10 +1,10 @@
 # ARES-XTS — Regime-Aware Crypto Market Maker
 
+*Work by Enock Isaboke — Principal Software Engineer & Solutions Architect.*
+
 A regime-aware market maker for Binance spot (BTCUSDT first). It earns the bid–ask spread by quoting both sides, and it changes how wide and how skewed it quotes according to which market regime a hidden Markov model says we are in.
 
 Source of this plan: *ARES-XTS: Regime-Aware Crypto Market Maker — Design & Mathematics* (Nov 1, 2026). The full design lives in [docs/design.md](docs/design.md) once exported; this README carries the plan, the mathematics, the build phases and the current status of this repository.
-
-**Work by Enock Isaboke — Principal Software Engineer & Solutions Architect.**
 ---
 
 ## Contents
