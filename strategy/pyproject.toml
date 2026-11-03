@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ares"
+version = "0.1.0"
+description = "ARES-XTS regime-aware market maker: research and regime brain"
+requires-python = ">=3.12"
+dependencies = ["numpy>=1.26", "scipy>=1.11", "jsonschema>=4.20"]
+
+[dependency-groups]
+dev = ["pytest>=8", "hypothesis>=6.100", "ruff>=0.6", "mypy>=1.10", "types-jsonschema"]
+
+[tool.setuptools.packages.find]
+include = ["ares*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = ["slow: long-running statistical recovery tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+ignore = ["E501", "E741", "SIM108"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B018"]
+
+[tool.mypy]
+python_version = "3.12"
+warn_unused_configs = true
+ignore_missing_imports = true
+
+# Strict typing where Python touches money or the C boundary.
+[[tool.mypy.overrides]]
+module = ["ares.core.*", "ares.live.*", "ares.control.*"]
+strict = true

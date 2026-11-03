@@ -1,0 +1,11 @@
+[Unit]
+Description=ARES-XTS nightly copy of raw recordings to object storage
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ares
+# Holds ARES_DATA_DIR and ARES_BACKUP_REMOTE (and RCLONE_CONFIG if not in ~ares/.config/rclone).
+EnvironmentFile=/etc/ares/backup.env
+ExecStart=/opt/ares-xts/deploy/backup-raw.sh

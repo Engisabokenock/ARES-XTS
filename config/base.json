@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "symbol": "BTCUSDT",
+  "venue": "binance_spot",
+  "mode": "offline",
+  "exchange": {
+    "tick_usdt": 0.01,
+    "lot_btc": 0.00001,
+    "maker_fee_rate": 0.00075,
+    "taker_fee_rate": 0.00075
+  },
+  "account": { "start_cash_usdt": 1000 },
+  "quoting": { "quote_size_btc": 0.0001, "entropy_shrink": 0.0 },
+  "features": {
+    "levels": 10,
+    "ofi_level_decay": 0.7,
+    "ofi_norm_halflife_s": 30,
+    "vol_halflife_s": 60,
+    "imbalance_levels": 5
+  },
+  "risk": { "max_orders_per_min": 20, "stale_s": 5, "regime_fallback_s": 1 },
+  "health": { "amber_spread_mult": 1.5, "amber_size_mult": 0.5 },
+  "live": { "require_validation": true, "dsr_min": 0.95, "pbo_max": 0.2 },
+  "recorder": {
+    "flush_s": 60,
+    "checkpoint_s": 600,
+    "exit_if_silent_s": 300,
+    "watchdog_s": 15,
+    "backoff_min_s": 1,
+    "backoff_max_s": 30,
+    "snapshot_limit": 1000
+  },
+  "data_quality": {
+    "stale_ms": 5000,
+    "max_lost_fraction": 0.001,
+    "min_consecutive_days": 7,
+    "checkpoint_levels": 100
+  },
+  "dashboard": { "host": "127.0.0.1", "port": 8787, "stream_hz": 2 },
+  "wire": { "host": "127.0.0.1", "port": 9876, "heartbeat_s": 1, "missed_heartbeats": 3 }
+}

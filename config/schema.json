@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ares-xts/config/base",
+  "title": "ARES-XTS operational configuration",
+  "description": "Numbers that matter but are not fitted: exchange filters, fees, operational thresholds. Fitted numbers live in config/params/.",
+  "type": "object",
+  "required": ["schema", "symbol", "venue", "mode", "exchange", "account", "quoting", "features", "risk", "health", "live", "recorder", "data_quality", "dashboard", "wire"],
+  "properties": {
+    "schema": { "const": 1 },
+    "symbol": { "type": "string", "minLength": 1 },
+    "venue": { "type": "string", "minLength": 1 },
+    "mode": { "enum": ["offline", "testnet", "live"] },
+    "exchange": {
+      "type": "object",
+      "required": ["tick_usdt", "lot_btc", "maker_fee_rate", "taker_fee_rate"],
+      "properties": {
+        "tick_usdt": { "type": "number", "exclusiveMinimum": 0 },
+        "lot_btc": { "type": "number", "exclusiveMinimum": 0 },
+        "maker_fee_rate": { "type": "number", "minimum": -0.01, "maximum": 0.01 },
+        "taker_fee_rate": { "type": "number", "minimum": 0, "maximum": 0.01 }
+      }
+    },
+    "account": {
+      "type": "object",
+      "required": ["start_cash_usdt"],
+      "properties": { "start_cash_usdt": { "type": "number", "exclusiveMinimum": 0 } }
+    },
+    "quoting": {
+      "type": "object",
+      "required": ["quote_size_btc", "entropy_shrink"],
+      "properties": {
+        "quote_size_btc": { "type": "number", "exclusiveMinimum": 0 },
+        "entropy_shrink": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "features": {
+      "type": "object",
+      "required": ["levels", "ofi_level_decay", "ofi_norm_halflife_s", "vol_halflife_s", "imbalance_levels"],
+      "properties": {
+        "levels": { "type": "integer", "minimum": 1, "maximum": 1000 },
+        "ofi_level_decay": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+        "ofi_norm_halflife_s": { "type": "number", "exclusiveMinimum": 0 },
+        "vol_halflife_s": { "type": "number", "exclusiveMinimum": 0 },
+        "imbalance_levels": { "type": "integer", "minimum": 1, "maximum": 1000 }
+      }
+    },
+    "risk": {
+      "type": "object",
+      "required": ["max_orders_per_min", "stale_s", "regime_fallback_s"],
+      "properties": {
+        "max_orders_per_min": { "type": "integer", "minimum": 1 },
+        "stale_s": { "type": "number", "exclusiveMinimum": 0 },
+        "regime_fallback_s": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "health": {
+      "type": "object",
+      "required": ["amber_spread_mult", "amber_size_mult"],
+      "properties": {
+        "amber_spread_mult": { "type": "number", "minimum": 1 },
+        "amber_size_mult": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "live": {
+      "type": "object",
+      "required": ["require_validation", "dsr_min", "pbo_max"],
+      "properties": {
+        "require_validation": { "type": "boolean" },
+        "dsr_min": { "type": "number", "minimum": 0, "maximum": 1 },
+        "pbo_max": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "recorder": {
+      "type": "object",
+      "required": ["flush_s", "checkpoint_s", "exit_if_silent_s", "watchdog_s", "backoff_min_s", "backoff_max_s", "snapshot_limit"],
+      "properties": {
+        "flush_s": { "type": "number", "minimum": 0 },
+        "checkpoint_s": { "type": "number", "minimum": 0 },
+        "exit_if_silent_s": { "type": "number", "minimum": 0 },
+        "watchdog_s": { "type": "number", "exclusiveMinimum": 0 },
+        "backoff_min_s": { "type": "number", "exclusiveMinimum": 0 },
+        "backoff_max_s": { "type": "number", "exclusiveMinimum": 0 },
+        "snapshot_limit": { "enum": [5, 10, 20, 50, 100, 500, 1000, 5000] }
+      }
+    },
+    "data_quality": {
+      "type": "object",
+      "required": ["stale_ms", "max_lost_fraction", "min_consecutive_days", "checkpoint_levels"],
+      "properties": {
+        "stale_ms": { "type": "integer", "minimum": 1 },
+        "max_lost_fraction": { "type": "number", "minimum": 0, "maximum": 1 },
+        "min_consecutive_days": { "type": "integer", "minimum": 1 },
+        "checkpoint_levels": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "dashboard": {
+      "type": "object",
+      "required": ["host", "port", "stream_hz"],
+      "properties": {
+        "host": { "enum": ["127.0.0.1", "::1", "localhost"] },
+        "port": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "stream_hz": { "type": "number", "exclusiveMinimum": 0, "maximum": 50 }
+      }
+    },
+    "wire": {
+      "type": "object",
+      "required": ["host", "port", "heartbeat_s", "missed_heartbeats"],
+      "properties": {
+        "host": { "enum": ["127.0.0.1", "::1", "localhost"] },
+        "port": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "heartbeat_s": { "type": "number", "exclusiveMinimum": 0 },
+        "missed_heartbeats": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

@@ -1,0 +1,29 @@
+# Build outputs
+engine/build/
+engine/build-debug/
+build/
+*.o
+*.obj
+*.dll
+*.so
+*.dylib
+*.exe
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+*.egg-info/
+.venv/
+
+# Node
+node_modules/
+dist/
+
+# Data and secrets: never committed (data/README.md is the only tracked file)
+data/*
+!data/README.md
+.env

@@ -1,0 +1,20 @@
+# Alternative to Docker: run the recorder under systemd.
+#   sudo cp deploy/systemd/ares-recorder.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ares-recorder
+[Unit]
+Description=ARES-XTS market-data recorder (Binance BTCUSDT)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ares
+WorkingDirectory=/opt/ares-xts/gateway
+ExecStart=/usr/bin/node node_modules/tsx/dist/cli.mjs src/index.ts record --venue mainnet --symbol BTCUSDT --out /srv/ares/data/raw --checkpoint-s 600 --flush-s 60
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

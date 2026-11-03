@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ares-xts/wire/1",
+  "title": "Gateway <-> engine wire protocol, version 1",
+  "description": "Contract 2. Newline-delimited JSON over TCP on localhost. Prices and quantities travel as decimal strings. Mirrored by gateway/src/protocol.ts (validateMessage) and strategy/ares/live/protocol.py.",
+  "type": "object",
+  "required": ["v", "type", "ts", "rts", "lat"],
+  "properties": {
+    "v": { "const": 1 },
+    "type": {
+      "enum": ["status", "snapshot", "depth", "trade", "order_ack", "fill", "order_reject", "cancel_ack",
+               "place", "cancel", "cancel_all", "market", "heartbeat"]
+    },
+    "ts": { "type": "integer", "minimum": 0, "description": "exchange time, ms" },
+    "rts": { "type": "integer", "minimum": 0, "description": "gateway receive time, ms" },
+    "lat": {
+      "type": "array", "maxItems": 16,
+      "items": { "type": "integer", "minimum": 0 },
+      "description": "monotonic nanosecond timestamps appended at each hop"
+    }
+  },
+  "$defs": {
+    "decimal": { "type": "string", "pattern": "^\\d+(\\.\\d+)?$" },
+    "positive": { "type": "string", "pattern": "^(?!0+(\\.0+)?$)\\d+(\\.\\d+)?$" },
+    "signed": { "type": "string", "pattern": "^-?(?!0+(\\.0+)?$)\\d+(\\.\\d+)?$" },
+    "level": { "type": "array", "minItems": 2, "maxItems": 2, "prefixItems": [{ "$ref": "#/$defs/positive" }, { "$ref": "#/$defs/decimal" }] },
+    "levels": { "type": "array", "items": { "$ref": "#/$defs/level" } },
+    "clientId": { "type": "string", "pattern": "^[.A-Z:/a-z0-9_-]{1,36}$" },
+    "side": { "enum": ["BUY", "SELL"] }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "type": { "const": "status" } } },
+      "then": {
+        "required": ["connected", "venue", "symbol", "message"],
+        "properties": {
+          "connected": { "type": "boolean" },
+          "venue": { "type": "string", "minLength": 1 },
+          "symbol": { "type": "string", "minLength": 1 },
+          "message": { "type": "string" }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "enum": ["snapshot", "depth"] } } },
+      "then": {
+        "required": ["bids", "asks"],
+        "properties": {
+          "bids": { "$ref": "#/$defs/levels" },
+          "asks": { "$ref": "#/$defs/levels" },
+          "lastUpdateId": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "trade" } } },
+      "then": {
+        "required": ["price", "qty", "side"],
+        "properties": { "price": { "$ref": "#/$defs/positive" }, "qty": { "$ref": "#/$defs/positive" }, "side": { "enum": [1, -1] } }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "order_ack" } } },
+      "then": {
+        "required": ["clientId", "exchangeId", "status"],
+        "properties": {
+          "clientId": { "$ref": "#/$defs/clientId" },
+          "exchangeId": { "type": "string", "minLength": 1 },
+          "status": { "enum": ["NEW", "PARTIALLY_FILLED", "FILLED", "CANCELED", "EXPIRED", "REJECTED"] }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "fill" } } },
+      "then": {
+        "required": ["clientId", "qty", "price", "fee", "feeAsset", "final"],
+        "properties": {
+          "clientId": { "$ref": "#/$defs/clientId" },
+          "qty": { "$ref": "#/$defs/signed" },
+          "price": { "$ref": "#/$defs/positive" },
+          "fee": { "$ref": "#/$defs/decimal" },
+          "feeAsset": { "type": "string", "minLength": 1 },
+          "final": { "type": "boolean" }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "enum": ["order_reject", "cancel_ack"] } } },
+      "then": {
+        "required": ["clientId", "reason"],
+        "properties": { "clientId": { "$ref": "#/$defs/clientId" }, "reason": { "type": "string" } }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "place" } } },
+      "then": {
+        "required": ["clientId", "side", "price", "qty", "postOnly"],
+        "properties": {
+          "clientId": { "$ref": "#/$defs/clientId" },
+          "side": { "$ref": "#/$defs/side" },
+          "price": { "$ref": "#/$defs/positive" },
+          "qty": { "$ref": "#/$defs/positive" },
+          "postOnly": { "const": true }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "cancel" } } },
+      "then": { "required": ["clientId"], "properties": { "clientId": { "$ref": "#/$defs/clientId" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "market" } } },
+      "then": {
+        "required": ["clientId", "side", "qty"],
+        "properties": { "clientId": { "$ref": "#/$defs/clientId" }, "side": { "$ref": "#/$defs/side" }, "qty": { "$ref": "#/$defs/positive" } }
+      }
+    }
+  ],
+  "unevaluatedProperties": false
+}

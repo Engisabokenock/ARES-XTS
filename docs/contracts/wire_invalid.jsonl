@@ -1,0 +1,28 @@
+{"why": "missing protocol version", "msg": {"ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "heartbeat"}}
+{"why": "unsupported protocol version", "msg": {"v": 2, "ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "heartbeat"}}
+{"why": "unknown message type", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "ping"}}
+{"why": "negative exchange time", "msg": {"v": 1, "ts": -1, "rts": 1793600000012, "lat": [], "type": "heartbeat"}}
+{"why": "fractional receive time", "msg": {"v": 1, "ts": 1793600000000, "rts": 1.5, "lat": [], "type": "heartbeat"}}
+{"why": "missing latency array", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "type": "heartbeat"}}
+{"why": "latency entries must be integers", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1.5], "type": "heartbeat"}}
+{"why": "status without symbol", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "status", "connected": true, "venue": "binance_spot", "message": "synced"}}
+{"why": "depth levels as numbers instead of strings", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "depth", "bids": [[67000.01, 0.5]], "asks": [["67000.03", "0.75"]]}}
+{"why": "depth level with three entries", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "depth", "bids": [["67000.01", "0"]], "asks": [["1", "2", "3"]]}}
+{"why": "depth price zero", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "depth", "bids": [["67000.01", "0"]], "asks": [["0", "1"]]}}
+{"why": "trade side zero", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "trade", "price": "67000.02", "qty": "0.0153", "side": 0}}
+{"why": "trade price in exponent form", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "trade", "price": "6.7e4", "qty": "0.0153", "side": 1}}
+{"why": "order_ack unknown status", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "order_ack", "clientId": "q-1793600000012-b", "exchangeId": "38291742", "status": "OPEN"}}
+{"why": "fill quantity as a number", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "fill", "clientId": "q-1793600000012-b", "qty": 0.0001, "price": "67000.01", "fee": "0.005", "feeAsset": "USDT", "final": true}}
+{"why": "fill quantity zero", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "fill", "clientId": "q-1793600000012-b", "qty": "0", "price": "67000.01", "fee": "0.005", "feeAsset": "USDT", "final": true}}
+{"why": "place without postOnly", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "place", "clientId": "q-1793600000014-b", "side": "BUY", "price": "66990.00", "qty": "0.0001"}}
+{"why": "place with postOnly false", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "place", "clientId": "q-1793600000014-b", "side": "BUY", "price": "66990.00", "qty": "0.0001", "postOnly": false}}
+{"why": "place with zero quantity", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "place", "clientId": "q-1793600000014-b", "side": "BUY", "price": "66990.00", "qty": "0.000", "postOnly": true}}
+{"why": "place with a negative price", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "place", "clientId": "q-1793600000014-b", "side": "BUY", "price": "-1", "qty": "0.0001", "postOnly": true}}
+{"why": "place side in lower case", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "place", "clientId": "q-1793600000014-b", "side": "buy", "price": "66990.00", "qty": "0.0001", "postOnly": true}}
+{"why": "clientId longer than 36 characters", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "place", "clientId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "side": "BUY", "price": "66990.00", "qty": "0.0001", "postOnly": true}}
+{"why": "clientId with a space", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "place", "clientId": "q 1", "side": "BUY", "price": "66990.00", "qty": "0.0001", "postOnly": true}}
+{"why": "cancel without clientId", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "cancel"}}
+{"why": "cancel_all must not carry a clientId", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "cancel_all", "clientId": "q-1"}}
+{"why": "unknown extra field", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "heartbeat", "extra": true}}
+{"why": "field from another message type", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "heartbeat", "price": "1"}}
+{"why": "market without side", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "market", "clientId": "u-1793600000015-1", "qty": "0.002"}}

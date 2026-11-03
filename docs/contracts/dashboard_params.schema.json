@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ares-xts/dashboard/params/1",
+  "title": "GET /api/params",
+  "description": "Contract 4. Active parameter version and its validation summary.",
+  "type": "object",
+  "required": ["v", "version", "symbol", "fitted_on", "validation", "live_ready"],
+  "additionalProperties": false,
+  "properties": {
+    "v": { "const": 1 },
+    "version": { "type": ["string", "null"] },
+    "symbol": { "type": "string", "minLength": 1 },
+    "fitted_on": {
+      "type": ["object", "null"],
+      "properties": { "from": { "type": "string" }, "to": { "type": "string" } }
+    },
+    "validation": {
+      "type": ["object", "null"],
+      "required": ["report", "dsr", "pbo"],
+      "properties": {
+        "report": { "type": "string" },
+        "dsr": { "type": "number", "minimum": 0, "maximum": 1 },
+        "pbo": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "live_ready": { "type": "boolean" },
+    "refusal": { "type": "string" }
+  }
+}

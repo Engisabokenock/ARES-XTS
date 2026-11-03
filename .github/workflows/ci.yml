@@ -1,0 +1,56 @@
+# Runs on every push and pull request. Branch protection on `main` should
+# require all four jobs (see CONTRIBUTING.md).
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpp-release:
+    name: C++ release build, tests, format and clang-tidy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: make build-cpp test-cpp lint-cpp
+
+  cpp-sanitize:
+    name: C++ debug build with ASan + UBSan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: make sanitize
+
+  python:
+    name: Python against the built library (ruff, mypy, pytest, test-file rule)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # The gateway is installed too: cross-language contract tests drive the real TypeScript side.
+      - run: make build-cpp build-py build-ts
+      - run: make lint-py check-tests
+      - run: make test-py  # includes C++/Python equivalence; golden-replay tests join from M2
+
+  typescript:
+    name: Gateway and dashboard (tsc, eslint, prettier, node:test)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: make build-ts lint-ts test-ts

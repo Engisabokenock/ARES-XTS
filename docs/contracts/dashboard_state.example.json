@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "ts_ms": 1793600000000,
+  "symbol": "BTCUSDT",
+  "book": { "bid_usdt": 67000.01, "ask_usdt": 67000.02, "microprice_usdt": 67000.016 },
+  "quotes": { "bid_usdt": 66925.0, "bid_btc": 0.0001, "ask_usdt": 67075.0, "ask_btc": 0.0001, "reason": "quote" },
+  "inventory_btc": 0.0003,
+  "pnl": { "realized_usdt": 1.25, "unrealized_usdt": -0.4, "fees_usdt": 0.31, "equity_usdt": 1000.54, "drawdown": 0.002 },
+  "regime": { "pi": [0.92, 0.07, 0.01], "entropy": 0.27 },
+  "health": "green",
+  "risk_state": "ok",
+  "limits": { "q_max_btc": 0.01, "max_notional_usdt": 1000, "daily_loss_usdt": 50, "max_drawdown": 0.03 },
+  "params_version": "2026-12-04_v1"
+}

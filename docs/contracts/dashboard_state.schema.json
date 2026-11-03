@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ares-xts/dashboard/state/1",
+  "title": "GET /api/state (and each /api/stream event)",
+  "description": "Contract 4. Full snapshot for the dashboard. Served by strategy/ares/api/server.py, consumed by dashboard/src/api.ts.",
+  "type": "object",
+  "required": ["v", "ts_ms", "symbol", "book", "quotes", "inventory_btc", "pnl", "regime", "health", "risk_state", "limits", "params_version"],
+  "additionalProperties": false,
+  "$defs": {
+    "num_or_null": { "type": ["number", "null"] }
+  },
+  "properties": {
+    "v": { "const": 1 },
+    "ts_ms": { "type": "integer", "minimum": 0 },
+    "symbol": { "type": "string", "minLength": 1 },
+    "book": {
+      "type": "object", "additionalProperties": false,
+      "required": ["bid_usdt", "ask_usdt", "microprice_usdt"],
+      "properties": {
+        "bid_usdt": { "$ref": "#/$defs/num_or_null" },
+        "ask_usdt": { "$ref": "#/$defs/num_or_null" },
+        "microprice_usdt": { "$ref": "#/$defs/num_or_null" }
+      }
+    },
+    "quotes": {
+      "type": "object", "additionalProperties": false,
+      "required": ["bid_usdt", "bid_btc", "ask_usdt", "ask_btc", "reason"],
+      "properties": {
+        "bid_usdt": { "$ref": "#/$defs/num_or_null" },
+        "bid_btc": { "type": "number", "minimum": 0 },
+        "ask_usdt": { "$ref": "#/$defs/num_or_null" },
+        "ask_btc": { "type": "number", "minimum": 0 },
+        "reason": { "type": "string" }
+      }
+    },
+    "inventory_btc": { "type": "number" },
+    "pnl": {
+      "type": "object", "additionalProperties": false,
+      "required": ["realized_usdt", "unrealized_usdt", "fees_usdt", "equity_usdt", "drawdown"],
+      "properties": {
+        "realized_usdt": { "type": "number" },
+        "unrealized_usdt": { "type": "number" },
+        "fees_usdt": { "type": "number" },
+        "equity_usdt": { "type": "number" },
+        "drawdown": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "regime": {
+      "type": "object", "additionalProperties": false,
+      "required": ["pi", "entropy"],
+      "properties": {
+        "pi": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number", "minimum": 0, "maximum": 1 } },
+        "entropy": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "health": { "enum": ["green", "amber", "red", "stop"] },
+    "risk_state": { "enum": ["ok", "pulled", "killed"] },
+    "limits": {
+      "type": "object", "additionalProperties": false,
+      "required": ["q_max_btc", "max_notional_usdt", "daily_loss_usdt", "max_drawdown"],
+      "properties": {
+        "q_max_btc": { "type": "number", "exclusiveMinimum": 0 },
+        "max_notional_usdt": { "type": "number", "exclusiveMinimum": 0 },
+        "daily_loss_usdt": { "type": "number", "exclusiveMinimum": 0 },
+        "max_drawdown": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1 }
+      }
+    },
+    "params_version": { "type": ["string", "null"] }
+  }
+}
