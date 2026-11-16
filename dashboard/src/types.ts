@@ -4,14 +4,15 @@ export type Health = 'green' | 'amber' | 'red' | 'stop';
 export type RiskState = 'ok' | 'pulled' | 'killed';
 
 export interface DashboardState {
-  v: 1;
+  v: 2;
   ts_ms: number;
   symbol: string;
   book: { bid_usdt: number | null; ask_usdt: number | null; microprice_usdt: number | null };
   quotes: { bid_usdt: number | null; bid_btc: number; ask_usdt: number | null; ask_btc: number; reason: string };
   inventory_btc: number;
   pnl: { realized_usdt: number; unrealized_usdt: number; fees_usdt: number; equity_usdt: number; drawdown: number };
-  regime: { pi: [number, number, number]; entropy: number };
+  // One probability per regime of the active parameter file (K = 2 to 4), calmest first.
+  regime: { pi: number[]; labels?: string[]; entropy: number };
   health: Health;
   risk_state: RiskState;
   limits: { q_max_btc: number; max_notional_usdt: number; daily_loss_usdt: number; max_drawdown: number };
@@ -19,7 +20,7 @@ export interface DashboardState {
 }
 
 export interface ParamsSummary {
-  v: 1;
+  v: 2;
   version: string | null;
   symbol: string;
   fitted_on: { from: string; to: string } | null;
@@ -37,7 +38,7 @@ const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object
 // Structural check of a state body; returns the first problem or null.
 export function checkState(x: unknown): string | null {
   if (!isObj(x)) return 'state must be an object';
-  if (x.v !== 1) return 'v: unsupported version';
+  if (x.v !== 2) return 'v: unsupported version';
   if (!isNum(x.ts_ms) || typeof x.symbol !== 'string') return 'ts_ms/symbol invalid';
   const b = x.book;
   if (!isObj(b) || !isNumOrNull(b.bid_usdt) || !isNumOrNull(b.ask_usdt) || !isNumOrNull(b.microprice_usdt))
@@ -53,8 +54,20 @@ export function checkState(x: unknown): string | null {
   )
     return 'pnl invalid';
   const r = x.regime;
-  if (!isObj(r) || !Array.isArray(r.pi) || r.pi.length !== 3 || !r.pi.every(isNum) || !isNum(r.entropy))
+  if (
+    !isObj(r) ||
+    !Array.isArray(r.pi) ||
+    r.pi.length < 2 ||
+    r.pi.length > 4 ||
+    !r.pi.every(isNum) ||
+    !isNum(r.entropy)
+  )
     return 'regime invalid';
+  if (
+    r.labels !== undefined &&
+    (!Array.isArray(r.labels) || r.labels.length !== r.pi.length || !r.labels.every((s) => typeof s === 'string'))
+  )
+    return 'regime labels invalid';
   if (typeof x.health !== 'string' || !HEALTH.has(x.health)) return 'health invalid';
   if (typeof x.risk_state !== 'string' || !RISK.has(x.risk_state)) return 'risk_state invalid';
   const l = x.limits;

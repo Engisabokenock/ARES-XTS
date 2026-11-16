@@ -2,8 +2,13 @@
 
     python -m ares convert [RAW_FILES_OR_DIRS ...] [--levels 10]
     python -m ares quality [--min-consecutive 7]
+    python -m ares fit --from 2026-11-09 --to 2026-12-02 [--states 2 3 4] [--starts 20]
+    python -m ares backtest --day 2026-11-10 [--params FILE] [--sim config/sim.json]
 
 Defaults read data/raw and write data/clean and data/reports at the repository root.
+`fit` writes config/params/<date>_v<N>.json and data/reports/params/<version>.md; it
+exits 0 when the historical validation passes and 3 when the file was written but a
+gate failed (the report says which).
 """
 
 from __future__ import annotations
@@ -35,7 +40,60 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("--report-dir", default=str(DATA_DIR / "reports"))
     q.add_argument("--min-consecutive", type=int, default=7)
     q.add_argument("--max-lost", type=float, default=0.001)
+    f = sub.add_parser("fit", help="fit the regime model and fill curves; write a parameter file and a regime report")
+    f.add_argument("--from", dest="date_from", required=True, help="first recorded day, YYYY-MM-DD")
+    f.add_argument("--to", dest="date_to", required=True, help="last recorded day, YYYY-MM-DD")
+    f.add_argument("--symbol", default="BTCUSDT")
+    f.add_argument("--clean-dir", default=None, help="daily files (default data/clean/<SYMBOL>)")
+    f.add_argument("--params-dir", default=None, help="where the parameter file goes (default config/params)")
+    f.add_argument("--report-dir", default=None, help="where the regime report goes (default data/reports/params)")
+    f.add_argument("--date", dest="release_date", default=None, help="date in the file name (default today, UTC)")
+    f.add_argument("--states", type=int, nargs="+", default=[2, 3, 4], choices=[2, 3, 4])
+    f.add_argument("--starts", type=int, default=20, help="starts for the identifiability check")
+    f.add_argument("--holdout-days", type=int, default=None, help="latest days kept out of the fit (default 1/4)")
+    f.add_argument("--sample-hours", type=float, default=24.0, help="hours sampled for state selection and starts")
+    f.add_argument("--max-iter", type=int, default=200)
+    f.add_argument("--final-max-iter", type=int, default=100)
+    f.add_argument("--policy-from", default=None, help="parameter file whose quoting/risk numbers are carried over")
+    f.add_argument("--seed", type=int, default=0)
+    b = sub.add_parser("backtest", help="market-making backtest of one recorded day in the C++ simulator")
+    b.add_argument("--day", required=True, help="YYYY-MM-DD")
+    b.add_argument("--symbol", default="BTCUSDT")
+    b.add_argument("--clean-dir", default=None)
+    b.add_argument("--params", default=None, help="parameter file (default: newest in config/params)")
+    b.add_argument("--sim", default=None, help="simulator settings (default config/sim.json)")
+    b.add_argument("--report-dir", default=None, help="default data/reports/backtest")
+    b.add_argument("--markout-s", type=float, default=5.0, help="horizon of the adverse-selection term")
     args = ap.parse_args(argv)
+
+    if args.cmd == "fit":
+        from ares.calibration import FitSettings, run_fit
+
+        out = run_fit(
+            FitSettings(
+                date_from=args.date_from,
+                date_to=args.date_to,
+                symbol=args.symbol,
+                clean_dir=Path(args.clean_dir) if args.clean_dir else None,
+                params_dir=Path(args.params_dir) if args.params_dir else None,
+                report_dir=Path(args.report_dir) if args.report_dir else None,
+                release_date=args.release_date,
+                candidates=tuple(sorted(set(args.states))),
+                n_starts=args.starts,
+                holdout_days=args.holdout_days,
+                sample_hours=args.sample_hours,
+                max_iter=args.max_iter,
+                final_max_iter=args.final_max_iter,
+                policy_from=Path(args.policy_from) if args.policy_from else None,
+                seed=args.seed,
+            )
+        )
+        return 0 if out.passed else 3
+
+    if args.cmd == "backtest":
+        from ares.backtest.mm_backtest import cli_backtest
+
+        return cli_backtest(args)
 
     if args.cmd == "convert":
         files = _raw_files(args.paths)

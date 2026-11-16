@@ -175,12 +175,30 @@ def test_rejects_non_finite_or_too_short_input():
 def test_em_is_monotone_and_reports_convergence(model):
     x, _ = R.simulate(TRUTH.copy(jump_model=model), 4000, np.random.default_rng(11))
     res = R.fit(x, jump_model=model, max_iter=400)
-    hist = np.asarray(res.loglik_history)
+    hist = np.asarray(res.objective_history)
     assert res.converged and res.monotone
     assert np.all(np.diff(hist) >= -1e-8 * np.abs(hist[:-1]))
     assert len(hist) == res.n_iter + 1
     assert np.all(np.diff(res.params.sigma) > 0)  # sorted calm -> violent
     assert res.params.sigma.min() >= res.sigma_floor
+
+
+def test_transition_prior_keeps_unseen_transitions_possible():
+    # The truth never goes calm -> violent directly, so that transition count is ~0 in the data.
+    A = np.array([[0.99, 0.01, 0.0], [0.02, 0.96, 0.02], [0.0, 0.05, 0.95]])
+    truth = TRUTH.copy(A=A)
+    x, _ = R.simulate(truth, 4000, np.random.default_rng(21))
+    ml = R.fit(x, init=truth, transition_prior=0.0, max_iter=60, warn=False)
+    c = 1.0
+    res = R.fit(x, init=truth, transition_prior=c, max_iter=60, warn=False)
+    assert ml.params.A[0, 2] < 1e-6  # maximum likelihood: effectively impossible
+    assert res.params.A.min() >= c / (len(x) - 1 + 3 * c)  # the prior's guaranteed floor
+    np.testing.assert_allclose(res.params.A.sum(axis=1), 1.0)
+    assert res.monotone and np.all(np.diff(res.objective_history) >= -1e-8 * np.abs(res.objective_history[:-1]))
+    # Well-observed transitions barely move.
+    assert abs(res.params.A[1, 1] - ml.params.A[1, 1]) < 0.01
+    with pytest.raises(ValueError):
+        R.fit(x, transition_prior=-1.0)
 
 
 def test_non_convergence_is_reported_not_hidden():
@@ -346,3 +364,81 @@ def test_exact_zero_returns_do_not_collapse_a_state():
     assert res.params.sigma.min() >= res.sigma_floor
     causal, _ = R.forward_filter(q, res.params)
     assert (causal.argmax(axis=1) == z).mean() > 0.8
+
+
+# ---------------------------------------------------------------- multi-sequence fitting and the live filter
+
+
+def test_sufficient_statistics_add_across_sequences():
+    x, _ = R.simulate(TRUTH, 4000, np.random.default_rng(41))
+    a, b = x[:2500], x[2500:]
+    both = R._accumulate([a, b], TRUTH)
+    sa, sb = R._accumulate([a], TRUTH), R._accumulate([b], TRUTH)
+    for f in ("S0", "S1", "S2", "xi", "gamma0", "occupancy"):
+        np.testing.assert_allclose(getattr(both, f), getattr(sa, f) + getattr(sb, f), rtol=1e-12)
+    assert both.loglik == pytest.approx(sa.loglik + sb.loglik, rel=1e-12)
+    # Two sequences are not one: no transition is counted across the boundary.
+    joined = R._accumulate([x], TRUTH)
+    assert joined.xi.sum() == pytest.approx(both.xi.sum() + 1.0, rel=1e-9)
+
+
+def test_fit_on_one_sequence_equals_fit_sequences():
+    x, _ = R.simulate(TRUTH, 3000, np.random.default_rng(42))
+    a = R.fit(x, max_iter=20, warn=False)
+    b = R.fit_sequences([x], max_iter=20, warn=False)
+    np.testing.assert_allclose(a.params.sigma, b.params.sigma, rtol=1e-12)
+    assert a.loglik_history == pytest.approx(b.loglik_history, rel=1e-12)
+    with pytest.raises(TypeError):
+        R.fit_sequences(x)  # one array is not a list of sequences
+
+
+def test_fit_sequences_is_monotone_over_many_short_segments():
+    rng = np.random.default_rng(43)
+    xs = [R.simulate(TRUTH, int(n), rng)[0] for n in rng.integers(200, 2000, 12)]
+    res = R.fit_sequences(xs, max_iter=60, warn=False)
+    assert res.monotone
+    assert np.all(np.diff(res.params.sigma) > 0)
+
+
+def test_filter_step_is_fast():
+    """README target for the online filter: under 50 microseconds per 100 ms step in Python."""
+    import time
+
+    x, _ = R.simulate(TRUTH, 6000, np.random.default_rng(44))
+    best = float("inf")
+    for _ in range(3):
+        f = R.OnlineRegimeFilter(TRUTH)
+        t = time.perf_counter()
+        for v in x:
+            f.step(v)
+        best = min(best, (time.perf_counter() - t) / len(x))
+    assert best < 50e-6, f"{best * 1e6:.1f} us per step"
+
+
+def test_fast_filter_survives_impossible_transitions():
+    """A zero in A and an observation only the unreachable state explains: the log-space fallback."""
+    p = TRUTH.copy(A=[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], pi0=[1.0, 0.0, 0.0])
+    f = R.OnlineRegimeFilter(p)
+    f.step(0.1)
+    pi = f.step(1e4)  # astronomically unlikely under the calm state, but not impossible
+    assert np.all(np.isfinite(pi)) and pi.sum() == pytest.approx(1.0)
+
+
+@pytest.mark.slow
+def test_twenty_random_starts_agree():
+    """Identifiability: the starts that reach the best likelihood agree on every volatility."""
+    x, _ = R.simulate(TRUTH, 20_000, np.random.default_rng(45))
+    ms = R.fit_multistart_sequences([x[:10_000], x[10_000:]], n_starts=20, rng=np.random.default_rng(9))
+    assert len(ms.logliks) == 20
+    assert ms.n_agreeing >= 10, ms.logliks
+    assert ms.sigma_spread < 0.02
+    np.testing.assert_allclose(ms.best.params.sigma, TRUTH.sigma, rtol=0.08)
+
+
+@pytest.mark.slow
+def test_held_out_sequences_select_three_states():
+    rng = np.random.default_rng(46)
+    train = [R.simulate(TRUTH, 6000, rng)[0] for _ in range(3)]
+    test = [R.simulate(TRUTH, 6000, rng)[0] for _ in range(2)]
+    sel = R.select_n_states_sequences(train, test, candidates=(2, 3, 4))
+    assert sel["selected"] == 3, [(r["n_states"], r["oos_loglik_per_obs"]) for r in sel["table"]]

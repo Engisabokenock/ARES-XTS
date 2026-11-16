@@ -1,5 +1,5 @@
 {
-  "schema": 1,
+  "schema": 2,
   "version": "2026-12-04_v1",
   "symbol": "BTCUSDT",
   "fitted_on": {
@@ -49,6 +49,17 @@
       2,
       5,
       10
+    ],
+    "pi0": [
+      0.6,
+      0.3,
+      0.1
+    ],
+    "jump_model": "poisson",
+    "labels": [
+      "calm",
+      "volatile",
+      "liquidation"
     ]
   },
   "fills": {
@@ -78,6 +89,6 @@
   "validation": {
     "report": "data/reports/2026-12-04_v1.html",
     "dsr": 0.97,
-    "pbo": 0.4
+    "pbo": 0.5
   }
 }

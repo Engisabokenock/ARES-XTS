@@ -3,12 +3,13 @@
 import ctypes
 import json
 
+import numpy as np
 import pytest
 
 from ares.core import engine as E
 from ares.core.config import load_config
 from ares.core.params import load_params
-from ares.core.paths import CONTRACTS_DIR, PARAMS_DIR
+from ares.core.paths import CONFIG_DIR, CONTRACTS_DIR, PARAMS_DIR
 
 SEC = 1_000_000_000
 
@@ -99,7 +100,53 @@ def test_fills_portfolio_and_kill_switch(library, config, params):
     assert eng.decide(2 * SEC).reason == E.REASON_QUOTE
 
 
-def test_sim_run_reports_not_implemented(library, config, params):
+def _sim():
+    return json.loads((CONFIG_DIR / "sim.json").read_text())
+
+
+def test_sim_run_on_an_empty_day(library, config, params):
+    empty = E.EventArrays(np.zeros(0), np.zeros(0), np.zeros(0), np.zeros(0), np.zeros(0))
+    run = E.sim_run(library, empty, config, params, _sim())
+    assert run.result["status"] == E.OK and run.result["n_fills"] == 0
+    assert len(run.fills) == 0 and run.fills.dtype == E.FILL_DTYPE
+
+
+def test_sim_run_status_codes(library, config, params):
+    empty = E.EventArrays(np.zeros(0), np.zeros(0), np.zeros(0), np.zeros(0), np.zeros(0))
     with pytest.raises(E.EngineError) as e:
-        E.sim_run(library, config, params)
-    assert e.value.status == E.ERR_NOT_IMPLEMENTED
+        E.sim_run(library, empty, config, params, {**_sim(), "typo_ms": 1})
+    assert e.value.status == E.ERR_SCHEMA
+    backwards = E.EventArrays([2, 1], [E.EV_TRADE] * 2, [1, 1], [100.0, 100.0], [1.0, 1.0])
+    with pytest.raises(E.EngineError) as e:
+        E.sim_run(library, backwards, config, params, _sim())
+    assert e.value.status == E.ERR_VALIDATION
+    with pytest.raises(E.EngineError) as e:  # the example file passes validation, an unvalidated one does not
+        E.sim_run(library, empty, config, {**params, "validation": {**params["validation"], "dsr": 0.0}}, _sim())
+    assert e.value.status == E.ERR_VALIDATION
+
+
+def test_regime_vector_length_must_match_the_parameter_file(library, config):
+    two = load_params(CONTRACTS_DIR / "params_valid" / "two_states.json")
+    eng = library.trading_engine({**config, "live": {**config["live"], "require_validation": False}})
+    eng.load_params(two)
+    book(eng)
+    eng.set_regime([0.6, 0.3, 0.1], 0.5, 0)  # three states for a two-state model: ignored
+    assert eng.decide(1 * SEC).reason == E.REASON_PULLED  # no valid regime yet: stale
+    book(eng)
+    eng.set_regime([0.9, 0.1], 0.47, 0)
+    assert eng.decide(2 * SEC).reason in (E.REASON_QUOTE, E.REASON_NO_QUOTE)
+    book(eng)
+    eng.set_regime([0.3, 0.7], 0.88, 0)  # the last state is liquidation
+    assert eng.decide(3 * SEC).reason == E.REASON_PULLED
+
+
+def test_on_depth_feeds_one_event_per_call(library, config, params):
+    eng = library.trading_engine(config)
+    eng.load_params(params)
+    eng.on_depth(0, [[50_000.0, 1.0], [49_999.0, 2.0]], [[50_000.5, 1.0], [50_001.0, 2.0]], replace=True)
+    eng.on_depth(SEC // 10, [[50_000.0, 2.0]], [])
+    eng.on_depth(SEC // 5, [], np.empty((0, 2)))
+    eng.set_regime([1.0, 0.0, 0.0], 0.0, 0)
+    d = eng.decide(SEC)
+    assert d.reason == E.REASON_QUOTE
+    assert int(library.lib.ares_on_depth(None, 0, 0, None, None, 0, None, None, 0)) == E.ERR_NULL

@@ -59,8 +59,13 @@ function fakeServer(): Promise<{ server: Server; url: string; calls: string[] }>
 test('the contract fixture passes the structural check; broken bodies do not', () => {
   assert.equal(checkState(STATE), null);
   assert.notEqual(checkState({ ...STATE, health: 'purple' }), null);
-  assert.notEqual(checkState({ ...STATE, regime: { pi: [1, 0], entropy: 0 } }), null);
-  assert.notEqual(checkState({ ...STATE, v: 2 }), null);
+  assert.notEqual(checkState({ ...STATE, regime: { pi: [1], entropy: 0 } }), null);
+  assert.notEqual(checkState({ ...STATE, regime: { pi: [0.2, 0.2, 0.2, 0.2, 0.2], entropy: 1 } }), null);
+  assert.notEqual(checkState({ ...STATE, regime: { pi: [0.5, 0.5], labels: ['calm'], entropy: 1 } }), null);
+  assert.notEqual(checkState({ ...STATE, v: 1 }), null);
+  // Any regime count a parameter file may carry (2 to 4) is accepted.
+  assert.equal(checkState({ ...STATE, regime: { pi: [0.9, 0.1], labels: ['calm', 'violent'], entropy: 0.47 } }), null);
+  assert.equal(checkState({ ...STATE, regime: { pi: [0.7, 0.1, 0.1, 0.1], entropy: 0.68 } }), null);
 });
 
 test('state, params, stream, kill and resume', async () => {

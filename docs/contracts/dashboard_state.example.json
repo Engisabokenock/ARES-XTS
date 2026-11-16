@@ -1,5 +1,5 @@
 {
-  "v": 1,
+  "v": 2,
   "ts_ms": 1793600000000,
   "symbol": "BTCUSDT",
   "book": { "bid_usdt": 67000.01, "ask_usdt": 67000.02, "microprice_usdt": 67000.016 },

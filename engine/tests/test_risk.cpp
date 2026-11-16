@@ -80,3 +80,32 @@ TEST(risk_set_limits_keeps_state) {
     CHECK(rm.killed());
     CHECK_NEAR(rm.limits().q_max, 0.02, 0);
 }
+
+TEST(risk_health_level_pulls_and_kills) {
+    ares::RiskManager rm(limits(), 1000.0);
+    CHECK(rm.on_update(0.0, 1000.0, 0.0, 0.0, 0.0, ares::kHealthAmber) == ares::RiskState::Ok);
+    CHECK(!rm.cancel_all_required());
+    CHECK(rm.on_update(0.0, 1000.0, 0.0, 0.0, 0.0, ares::kHealthRed) == ares::RiskState::Pulled);
+    CHECK(rm.pull_cause() == ares::PullCause::HealthRed);
+    CHECK(rm.cancel_all_required());
+    CHECK(rm.on_update(0.0, 1000.0, 0.0, 0.0, 0.0, ares::kHealthGreen) == ares::RiskState::Ok);  // red clears
+    CHECK(rm.on_update(0.0, 1000.0, 0.9, 0.0, 0.0, ares::kHealthGreen) == ares::RiskState::Pulled);
+    CHECK(rm.pull_cause() == ares::PullCause::Liquidation);
+    CHECK(rm.on_update(0.0, 1000.0, 0.0, 0.0, 0.0, ares::kHealthStop) == ares::RiskState::Killed);
+    CHECK(rm.on_update(0.0, 1000.0, 0.0, 0.0, 0.0, ares::kHealthGreen) == ares::RiskState::Killed);  // latched
+    CHECK(rm.reason() == "model health stop");
+}
+
+TEST(risk_flatten_order_only_while_killed) {
+    ares::RiskManager rm(limits(), 1000.0);
+    CHECK(!rm.flatten_order(0.005, 0.00001).send);
+    rm.kill("manual");
+    const auto f = rm.flatten_order(0.0050049, 0.00001);
+    CHECK(f.send && f.side == ares::Side::Sell);
+    CHECK_NEAR(f.qty_btc, 0.005, 1e-12);  // rounded down to the lot: never flips
+    const auto g = rm.flatten_order(-0.002, 0.00001);
+    CHECK(g.send && g.side == ares::Side::Buy && std::fabs(g.qty_btc - 0.002) < 1e-12);
+    CHECK(!rm.flatten_order(0.000004, 0.00001).send);  // dust below one lot
+    rm.resume(1000.0);
+    CHECK(!rm.flatten_order(0.005, 0.00001).send);
+}

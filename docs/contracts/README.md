@@ -7,10 +7,10 @@ sides, the fixtures and the version together.
 
 | # | Interface | Version | Definition | Implemented in | Contract tests |
 | --- | --- | --- | --- | --- | --- |
-| 1 | C interface, engine ↔ Python | `ARES_ABI_VERSION 3` | [engine/include/ares/capi.h](../../engine/include/ares/capi.h) | `engine/src/capi.cpp`, `strategy/ares/core/engine.py` | `engine/tests/test_engine.cpp`, `strategy/tests/test_engine_abi.py` |
+| 1 | C interface, engine ↔ Python | `ARES_ABI_VERSION 5` | [engine/include/ares/capi.h](../../engine/include/ares/capi.h) | `engine/src/capi.cpp`, `strategy/ares/core/engine.py` | `engine/tests/test_engine.cpp`, `strategy/tests/test_engine_abi.py` |
 | 2 | Wire protocol, gateway ↔ engine | `v: 1` | [wire.schema.json](wire.schema.json) | `gateway/src/protocol.ts`, `gateway/src/engineLink.ts`, `strategy/ares/live/protocol.py` | `gateway/src/tests/protocol.test.ts`, `strategy/tests/test_protocol.py` |
-| 3 | Parameter file | `schema: 1` | [config/params/schema.json](../../config/params/schema.json) | `engine/include/ares/config.hpp`, `strategy/ares/core/params.py` | `engine/tests/test_config.cpp`, `strategy/tests/test_params.py` |
-| 4 | Dashboard API | `v: 1` | [dashboard_state.schema.json](dashboard_state.schema.json), [dashboard_params.schema.json](dashboard_params.schema.json) | `strategy/ares/api/server.py`, `dashboard/src/api.ts` | `strategy/tests/test_dashboard_api.py`, `dashboard/src/tests/api.test.ts` |
+| 3 | Parameter file | `schema: 2` | [config/params/schema.json](../../config/params/schema.json) | `engine/include/ares/params.hpp`, `strategy/ares/core/params.py` | `engine/tests/test_params.cpp`, `strategy/tests/test_params.py` |
+| 4 | Dashboard API | state `v: 2`, params `v: 1` | [dashboard_state.schema.json](dashboard_state.schema.json), [dashboard_params.schema.json](dashboard_params.schema.json) | `strategy/ares/api/server.py`, `dashboard/src/api.ts` | `strategy/tests/test_dashboard_api.py`, `dashboard/src/tests/api.test.ts` |
 
 ## 1. C interface
 
@@ -21,10 +21,23 @@ fail return a status code (`ARES_OK` = 0, negative on error, message from
 from its own constant, and a test compares every struct's size and field
 offsets (reported by `ares_struct_layout`) with the ctypes mirror.
 
-Book and regime calls carry no timestamp, so the engine stamps them with the
-time of the next `ares_decide` call: staleness is measured to within one
-decision interval. `ares_sim_run` returns `ARES_ERR_NOT_IMPLEMENTED` until the
-simulator milestone.
+`ares_on_depth` (ABI 4) is the live book path: one exchange depth message per
+call, carrying its event time, and the features are updated once per message.
+`replace = 1` marks a full snapshot (resync): the book is rebuilt, and no OFI is
+computed across the snapshot. The single-level `ares_on_book`/`ares_on_clear` and
+the regime call carry no timestamp, so the engine stamps them with the time of
+the next `ares_decide` call. An engine uses one book path, not both. Staleness
+is measured to within one decision interval.
+
+ABI 5 (M3/M4): the regime vector has K entries, K being the loaded parameter
+file's number of states (2 to 4; `ARES_MAX_REGIMES` 4); a vector of another
+length is ignored, so the staleness guard takes over. `AresQuoteIn` carries
+`n_states` and arrays of 4. `ares_sim_run(events, config, params, sim, buffers,
+result)` runs a whole day in the simulator: events are columnar (book level,
+book clear, trade, regime row, health; see `capi.h`), `sim` is `config/sim.json`
+(schema `config/sim.schema.json`), and fills (`AresFill`) and the equity curve
+(`AresEquityPoint`) are written into caller-owned buffers; the result counts
+everything even when a buffer is full.
 
 ## 2. Wire protocol
 
@@ -43,14 +56,22 @@ Fixtures: `wire_valid.jsonl` (one message per line, every type) and
 
 ## 3. Parameter file
 
-One versioned JSON file in `config/params/` carries every fitted number. Both
-sides validate it against the schema plus one rule the schema cannot express:
-each row of `hmm.A` sums to 1 (within 1e-6). A file whose `validation` block
-does not pass the thresholds in `config/base.json` (`live.dsr_min`,
-`live.pbo_max`) parses but is refused by the live loop.
+One versioned JSON file in `config/params/` carries every fitted number. Schema
+2 allows 2 to 4 regimes. Both sides validate it against the schema plus the
+rules the schema cannot express: every per-state array (and `hmm.pi0`,
+`hmm.labels` when present) has K = len(`hmm.sigma`) entries and `hmm.A` is
+K x K; each row of `hmm.A`, and `hmm.pi0`, sums to 1 (within 1e-6);
+`hmm.sigma` is sorted ascending, so state K-1 is the liquidation regime. An
+optional `fit` object records how the file was produced and is ignored by the
+engine. A file whose `validation` block does not pass the thresholds in
+`config/base.json` (`live.dsr_min`, `live.pbo_max`) parses but is refused by
+the live loop; `python -m ares fit` writes `dsr 0`, `pbo 1` until the backtest
+gates have run.
 
-Fixtures: `params_invalid/` (each file breaks exactly one rule; both sides
-must reject all of them) and `params_live_refused/` (valid, but refused live).
+Fixtures, regenerated from the example by `strategy/tools/make_params_fixtures.py`:
+`params_invalid/` (each file breaks exactly one rule; both sides must reject
+all of them), `params_live_refused/` (valid, but refused live) and
+`params_valid/` (2 and 4 states; both sides must accept them).
 
 ## 4. Dashboard API
 
@@ -63,4 +84,6 @@ must reject all of them) and `params_live_refused/` (valid, but refused live).
 
 The server binds to localhost only and refuses any other address; it is
 reached over an SSH tunnel or a TLS reverse proxy, never exposed directly.
-Fixture: `dashboard_state.example.json`.
+Fixture: `dashboard_state.example.json`. State `v: 2`: `regime.pi` has one
+entry per regime of the active parameter file (2 to 4) and may come with
+`regime.labels` of the same length.

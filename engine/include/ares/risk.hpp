@@ -2,6 +2,12 @@
 // Risk manager (README section 13). Checked twice: before every order and on
 // every price update, even when no order is sent. Limits come from the
 // parameter file and config; there are no default values here.
+//
+// It also owns the model-health ladder's hard rungs (README section 15): red
+// pulls every quote, stop kills. Any state other than Ok means "cancel every
+// resting quote" (cancel_all_required); a kill additionally flattens the
+// inventory with one market order (flatten_order), which bypasses every other
+// check because it only ever reduces risk.
 
 #include <cmath>
 #include <deque>
@@ -23,6 +29,17 @@ struct RiskLimits {
 
 enum class RiskState { Ok, Pulled, Killed };
 enum class Verdict { Approve, Reject };
+enum class PullCause { None, Liquidation, Stale, HealthRed };
+
+// Model-health level from Python (0 green, 1 amber, 2 red, 3 stop).
+enum HealthLevel : int { kHealthGreen = 0, kHealthAmber = 1, kHealthRed = 2, kHealthStop = 3 };
+
+// A market order that flattens the inventory: side and size, or none.
+struct FlattenOrder {
+    bool send = false;
+    Side side = Side::Sell;
+    double qty_btc = 0.0;
+};
 
 class RiskManager {
 public:
@@ -30,29 +47,53 @@ public:
         : lim_(limits), day_start_equity_(start_equity_usdt), peak_equity_(start_equity_usdt) {}
 
     // Continuous monitoring. Kills latch until resume(); pulls clear by themselves.
-    RiskState on_update(double now_s, double equity_usdt, double pi_liquidation, double book_ts_s, double regime_ts_s) {
+    // health: the model-health level; red pulls, stop kills (latched like any kill).
+    RiskState on_update(double now_s, double equity_usdt, double pi_liquidation, double book_ts_s, double regime_ts_s,
+                        int health = kHealthGreen) {
         if (equity_usdt > peak_equity_) peak_equity_ = equity_usdt;
         if (state_ != RiskState::Killed) {
-            if (equity_usdt - day_start_equity_ <= -lim_.daily_loss) {
+            if (health >= kHealthStop) {
+                kill("model health stop");
+            } else if (equity_usdt - day_start_equity_ <= -lim_.daily_loss) {
                 kill("daily loss limit");
             } else if (peak_equity_ > 0.0 && (peak_equity_ - equity_usdt) / peak_equity_ >= lim_.max_drawdown) {
                 kill("drawdown limit");
             }
         }
-        if (state_ == RiskState::Killed) return state_;
+        if (state_ == RiskState::Killed) {
+            cause_ = PullCause::None;
+            return state_;
+        }
 
         const bool stale = now_s - book_ts_s > lim_.stale_s || now_s - regime_ts_s > lim_.stale_s;
-        if (pi_liquidation > lim_.pull_threshold) {
-            state_ = RiskState::Pulled;
-            reason_ = "liquidation regime";
+        if (health >= kHealthRed) {
+            pull(PullCause::HealthRed, "model health red");
+        } else if (pi_liquidation > lim_.pull_threshold) {
+            pull(PullCause::Liquidation, "liquidation regime");
         } else if (stale) {
-            state_ = RiskState::Pulled;
-            reason_ = "stale data";
+            pull(PullCause::Stale, "stale data");
         } else {
             state_ = RiskState::Ok;
+            cause_ = PullCause::None;
             reason_.clear();
         }
         return state_;
+    }
+
+    // Cancel-all path: whenever the state is not Ok, no quote may rest on the book.
+    bool cancel_all_required() const { return state_ != RiskState::Ok; }
+
+    // Kill-switch flattening: one market order taking the inventory to zero (rounded
+    // down to the lot). Only while killed; reduces risk, so no other check applies.
+    FlattenOrder flatten_order(double q_now_btc, double lot_btc) const {
+        FlattenOrder f;
+        if (state_ != RiskState::Killed || !(lot_btc > 0.0)) return f;
+        const double qty = std::floor(std::fabs(q_now_btc) / lot_btc + 1e-9) * lot_btc;
+        if (!(qty > 0.0)) return f;
+        f.send = true;
+        f.side = q_now_btc > 0.0 ? Side::Sell : Side::Buy;
+        f.qty_btc = qty;
+        return f;
     }
 
     // Inventory and notional limits only; no rate accounting. Used when deciding quotes.
@@ -81,12 +122,14 @@ public:
 
     void kill(const std::string& reason) {
         state_ = RiskState::Killed;
+        cause_ = PullCause::None;
         reason_ = reason;
     }
 
     // Only a human resumes after a kill (dashboard).
     void resume(double equity_usdt) {
         state_ = RiskState::Ok;
+        cause_ = PullCause::None;
         reason_.clear();
         peak_equity_ = equity_usdt;
     }
@@ -97,12 +140,19 @@ public:
     void set_limits(const RiskLimits& limits) { lim_ = limits; }
 
     RiskState state() const { return state_; }
+    PullCause pull_cause() const { return cause_; }
     bool killed() const { return state_ == RiskState::Killed; }
     const std::string& reason() const { return reason_; }
     const RiskLimits& limits() const { return lim_; }
     double peak_equity() const { return peak_equity_; }
 
 private:
+    void pull(PullCause cause, const char* reason) {
+        state_ = RiskState::Pulled;
+        cause_ = cause;
+        reason_ = reason;
+    }
+
     // The new inventory lies between zero and the current one (no flip).
     static bool reduces(double q_now, double q_new, double qty) {
         return qty > 0.0 &&
@@ -113,6 +163,7 @@ private:
     double day_start_equity_;
     double peak_equity_;
     RiskState state_ = RiskState::Ok;
+    PullCause cause_ = PullCause::None;
     std::string reason_;
     std::deque<double> orders_;
 };

@@ -121,8 +121,13 @@ TEST(post_only_clamp) {
 TEST(entropy_and_health_multipliers) {
     double certain[3] = {1.0, 0.0, 0.0};
     double uniform[3] = {1.0 / 3, 1.0 / 3, 1.0 / 3};
-    CHECK_NEAR(ares::normalized_entropy(certain), 0.0, 1e-15);
-    CHECK_NEAR(ares::normalized_entropy(uniform), 1.0, 1e-12);
+    CHECK_NEAR(ares::normalized_entropy(certain, 3), 0.0, 1e-15);
+    CHECK_NEAR(ares::normalized_entropy(uniform, 3), 1.0, 1e-12);
+    const double half[2] = {0.5, 0.5};
+    const double quarter[4] = {0.25, 0.25, 0.25, 0.25};
+    CHECK_NEAR(ares::normalized_entropy(half, 2), 1.0, 1e-12);  // normalised by ln K for any K
+    CHECK_NEAR(ares::normalized_entropy(quarter, 4), 1.0, 1e-12);
+    CHECK_NEAR(ares::normalized_entropy(certain, 1), 0.0, 0.0);
     auto r = calm_regime();
     r.pi[0] = 0.5;
     r.pi[1] = 0.5;
@@ -140,4 +145,46 @@ TEST(entropy_and_health_multipliers) {
     const auto amber = ares::compute_quotes({50000.0, 0.0, 0.0, 0.0, 0.0}, r, cfg);
     CHECK_NEAR(amber.total_spread, 1.5 * plain.total_spread, 1e-9);
     CHECK_NEAR(amber.bid_size, 0.5 * plain.bid_size, 1e-12);
+}
+
+TEST(regime_count_two_and_four_states) {
+    // The liquidation regime is always the last state, whatever K is.
+    auto cfg = base_cfg();
+    ares::RegimeInputs two;
+    two.n = 2;
+    two.pi[0] = 0.3;
+    two.pi[1] = 0.7;
+    two.sigma_bps[0] = 2.0;
+    two.sigma_bps[1] = 9.0;
+    two.k[0] = two.k[1] = 1.0;
+    CHECK(ares::compute_quotes({50000.0, 0.0, 0.0, 0.0, 0.0}, two, cfg).reason == ares::kPulledLiquidation);
+    two.pi[0] = 0.7;
+    two.pi[1] = 0.3;
+    const auto q2 = ares::compute_quotes({50000.0, 0.0, 0.0, 0.0, 0.0}, two, cfg);
+    CHECK(q2.bid_on && q2.ask_on);
+    const double s2 = 50000.0 * 1e-4;
+    CHECK_NEAR(q2.sigma, std::sqrt(0.7 * (2.0 * s2) * (2.0 * s2) + 0.3 * (9.0 * s2) * (9.0 * s2)), 1e-12);
+
+    ares::RegimeInputs four;
+    four.n = 4;
+    const double pi4[4] = {0.4, 0.3, 0.2, 0.1};
+    for (int i = 0; i < 4; ++i) {
+        four.pi[i] = pi4[i];
+        four.sigma_bps[i] = 1.0 + i;
+        four.k[i] = 2.0 - 0.4 * i;
+    }
+    const auto q4 = ares::compute_quotes({50000.0, 0.0, 0.0, 0.0, 0.0}, four, cfg);
+    CHECK_NEAR(q4.k_eff, 0.4 * 2.0 + 0.3 * 1.6 + 0.2 * 1.2 + 0.1 * 0.8, 1e-12);
+    CHECK_NEAR(q4.entropy, ares::normalized_entropy(pi4, 4), 0.0);
+    four.pi[3] = 0.65;
+    four.pi[0] = 0.0;
+    four.pi[1] = 0.2;
+    four.pi[2] = 0.15;
+    CHECK(ares::compute_quotes({50000.0, 0.0, 0.0, 0.0, 0.0}, four, cfg).reason == ares::kPulledLiquidation);
+
+    ares::RegimeInputs bad = two;
+    bad.n = 5;
+    CHECK(ares::compute_quotes({50000.0, 0.0, 0.0, 0.0, 0.0}, bad, cfg).reason == ares::kBadInput);
+    bad.n = 0;
+    CHECK(ares::compute_quotes({50000.0, 0.0, 0.0, 0.0, 0.0}, bad, cfg).reason == ares::kBadInput);
 }

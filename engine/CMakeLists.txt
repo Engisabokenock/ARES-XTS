@@ -44,12 +44,24 @@ endif()
 # One test executable; one test file per engine header (tests/test_<header>.cpp).
 file(GLOB ARES_TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.cpp)
 add_executable(test_engine ${ARES_TEST_SOURCES} src/capi.cpp)
-target_include_directories(test_engine PRIVATE include tests)
+# bench/ holds the std::map book the property tests compare against.
+target_include_directories(test_engine PRIVATE include tests bench)
 # Contract tests read config/ and docs/contracts/ from the repository.
 target_compile_definitions(test_engine PRIVATE ARES_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")
 if(MINGW)
   target_link_options(test_engine PRIVATE -static-libgcc -static-libstdc++ -static)
 endif()
 
+# Order book and feature benchmark against the std::map baseline.
+add_executable(bench_features bench/bench_features.cpp)
+target_include_directories(bench_features PRIVATE include bench)
+if(MINGW)
+  target_link_options(bench_features PRIVATE -static-libgcc -static-libstdc++ -static)
+endif()
+
 enable_testing()
 add_test(NAME test_engine COMMAND test_engine)
+# The 2 µs budget only means something in an optimised, uninstrumented build.
+if(CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT ARES_SANITIZE)
+  add_test(NAME bench_features COMMAND bench_features --check)
+endif()

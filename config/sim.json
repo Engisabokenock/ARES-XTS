@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "place_latency_ms": 150,
+  "cancel_latency_ms": 150,
+  "report_latency_ms": 150,
+  "decision_interval_ms": 100,
+  "exchange_orders_per_10s": 50,
+  "flatten_on_kill": true,
+  "equity_sample_ms": 1000
+}

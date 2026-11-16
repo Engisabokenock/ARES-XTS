@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "ares-xts/dashboard/state/1",
+  "$id": "ares-xts/dashboard/state/2",
   "title": "GET /api/state (and each /api/stream event)",
   "description": "Contract 4. Full snapshot for the dashboard. Served by strategy/ares/api/server.py, consumed by dashboard/src/api.ts.",
   "type": "object",
@@ -10,7 +10,7 @@
     "num_or_null": { "type": ["number", "null"] }
   },
   "properties": {
-    "v": { "const": 1 },
+    "v": { "const": 2 },
     "ts_ms": { "type": "integer", "minimum": 0 },
     "symbol": { "type": "string", "minLength": 1 },
     "book": {
@@ -49,7 +49,8 @@
       "type": "object", "additionalProperties": false,
       "required": ["pi", "entropy"],
       "properties": {
-        "pi": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number", "minimum": 0, "maximum": 1 } },
+        "pi": { "type": "array", "minItems": 2, "maxItems": 4, "items": { "type": "number", "minimum": 0, "maximum": 1 }, "description": "one probability per regime of the active parameter file (K = 2 to 4), calmest first" },
+        "labels": { "type": "array", "minItems": 2, "maxItems": 4, "items": { "type": "string", "minLength": 1 }, "description": "optional regime names from the parameter file, same length as pi" },
         "entropy": { "type": "number", "minimum": 0, "maximum": 1 }
       }
     },

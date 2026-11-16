@@ -17,11 +17,13 @@ INVENTORY_CAP_ASK = 4
 FEE_FLOOR = 8
 BAD_INPUT = 16
 
-LIQUIDATION = 2
+MAX_REGIMES = 4  # K is 2 to 4 in a parameter file; state K-1 is the liquidation regime
 
 
 @dataclass
 class RegimeInputs:
+    """Per-regime inputs for K = len(pi) regimes, sorted calmest first (state K-1 is liquidation)."""
+
     pi: list[float]
     sigma_bps: list[float]  # diffusive vol per regime, bps per sqrt(s)
     k: list[float]  # liquidity density per regime, 1/USDT
@@ -84,6 +86,9 @@ def as_total_spread(gamma_per_usdt: float, sigma_usdt_per_sqrt_s: float, tau_s: 
 
 
 def normalized_entropy(pi: list[float]) -> float:
+    """H(pi) / ln K; 0 for a single regime."""
+    if len(pi) < 2:
+        return 0.0
     h = 0.0
     for p in pi:
         if p > 0.0:
@@ -101,13 +106,22 @@ def _ceil_to(x: float, step: float) -> float:
 
 def compute_quotes(m: MarketInputs, reg: RegimeInputs, cfg: QuoteConfig) -> Quotes:
     out = Quotes()
-    if not (m.s > 0.0) or not (cfg.gamma > 0.0) or not (cfg.tick > 0.0) or not (cfg.lot > 0.0):
+    n = len(reg.pi)
+    if (
+        not (m.s > 0.0)
+        or not (cfg.gamma > 0.0)
+        or not (cfg.tick > 0.0)
+        or not (cfg.lot > 0.0)
+        or not (1 <= n <= MAX_REGIMES)
+        or len(reg.sigma_bps) != n
+        or len(reg.k) != n
+    ):
         out.reason = BAD_INPUT
         return out
 
     var_eff = 0.0
     k_eff = 0.0
-    for i in range(3):
+    for i in range(n):
         sig_usdt = reg.sigma_bps[i] * m.s * 1e-4
         var_eff += reg.pi[i] * sig_usdt * sig_usdt
         k_eff += reg.pi[i] * reg.k[i]
@@ -126,7 +140,7 @@ def compute_quotes(m: MarketInputs, reg: RegimeInputs, cfg: QuoteConfig) -> Quot
         as_total_spread(cfg.gamma, sigma, cfg.tau_s, k_eff) * (1.0 + cfg.c_entropy_spread * h) * cfg.spread_multiplier
     )
 
-    if reg.pi[LIQUIDATION] > cfg.pull_threshold:
+    if reg.pi[n - 1] > cfg.pull_threshold:
         out.reason = PULLED_LIQUIDATION
         return out
 

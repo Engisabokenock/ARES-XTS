@@ -3,6 +3,7 @@
 
 #include "ares/capi.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <exception>
@@ -15,7 +16,11 @@
 #include "ares/hmm.hpp"
 #include "ares/json.hpp"
 #include "ares/orderbook.hpp"
+#include "ares/params.hpp"
 #include "ares/quoting.hpp"
+#include "ares/simulator.hpp"
+
+static_assert(ARES_MAX_REGIMES == ares::kMaxRegimes, "capi.h and quoting.hpp disagree on the regime count");
 
 namespace {
 
@@ -35,6 +40,8 @@ int guarded(F&& f) {
         return fail(ARES_ERR_JSON, e.what());
     } catch (const ares::ConfigError& e) {
         return fail(ARES_ERR_SCHEMA, e.what());
+    } catch (const ares::SimError& e) {
+        return fail(e.status(), e.what());
     } catch (const std::exception& e) {
         return fail(ARES_ERR_INTERNAL, e.what());
     } catch (...) {
@@ -103,9 +110,45 @@ int ares_struct_layout(int which, int64_t* out, int n) {
                  ARES_OFF(AresEvents, side), ARES_OFF(AresEvents, px_usdt), ARES_OFF(AresEvents, qty_btc)});
         case ARES_STRUCT_SIM_RESULT:
             return write_layout<AresSimResult>(out, n,
-                                               {ARES_OFF(AresSimResult, pnl_usdt), ARES_OFF(AresSimResult, fees_usdt),
-                                                ARES_OFF(AresSimResult, max_drawdown), ARES_OFF(AresSimResult, n_fills),
+                                               {ARES_OFF(AresSimResult, pnl_usdt),
+                                                ARES_OFF(AresSimResult, fees_usdt),
+                                                ARES_OFF(AresSimResult, max_drawdown),
+                                                ARES_OFF(AresSimResult, final_inventory_btc),
+                                                ARES_OFF(AresSimResult, final_cash_usdt),
+                                                ARES_OFF(AresSimResult, final_mid_usdt),
+                                                ARES_OFF(AresSimResult, volume_btc),
+                                                ARES_OFF(AresSimResult, max_abs_inventory_btc),
+                                                ARES_OFF(AresSimResult, n_fills),
+                                                ARES_OFF(AresSimResult, n_maker_fills),
+                                                ARES_OFF(AresSimResult, n_taker_fills),
+                                                ARES_OFF(AresSimResult, n_orders),
+                                                ARES_OFF(AresSimResult, n_cancels),
+                                                ARES_OFF(AresSimResult, n_post_only_rejects),
+                                                ARES_OFF(AresSimResult, n_rate_limited),
+                                                ARES_OFF(AresSimResult, n_decisions),
+                                                ARES_OFF(AresSimResult, n_events),
+                                                ARES_OFF(AresSimResult, n_fills_written),
+                                                ARES_OFF(AresSimResult, n_equity_written),
+                                                ARES_OFF(AresSimResult, killed),
                                                 ARES_OFF(AresSimResult, status)});
+        case ARES_STRUCT_FILL:
+            return write_layout<AresFill>(
+                out, n,
+                {ARES_OFF(AresFill, ts_ns), ARES_OFF(AresFill, order_id), ARES_OFF(AresFill, px_usdt),
+                 ARES_OFF(AresFill, qty_btc), ARES_OFF(AresFill, fee_usdt), ARES_OFF(AresFill, mid_usdt),
+                 ARES_OFF(AresFill, limit_px_usdt), ARES_OFF(AresFill, queue_ahead_btc), ARES_OFF(AresFill, side),
+                 ARES_OFF(AresFill, liquidity), ARES_OFF(AresFill, cause), ARES_OFF(AresFill, regime)});
+        case ARES_STRUCT_EQUITY_POINT:
+            return write_layout<AresEquityPoint>(
+                out, n,
+                {ARES_OFF(AresEquityPoint, ts_ns), ARES_OFF(AresEquityPoint, equity_usdt),
+                 ARES_OFF(AresEquityPoint, cash_usdt), ARES_OFF(AresEquityPoint, inventory_btc),
+                 ARES_OFF(AresEquityPoint, mid_usdt)});
+        case ARES_STRUCT_SIM_BUFFERS:
+            return write_layout<AresSimBuffers>(
+                out, n,
+                {ARES_OFF(AresSimBuffers, fills), ARES_OFF(AresSimBuffers, fills_cap), ARES_OFF(AresSimBuffers, equity),
+                 ARES_OFF(AresSimBuffers, equity_cap)});
         case ARES_STRUCT_QUOTE_IN:
             return write_layout<AresQuoteIn>(out, n,
                                              {ARES_OFF(AresQuoteIn, s),
@@ -129,7 +172,8 @@ int ares_struct_layout(int which, int64_t* out, int n) {
                                               ARES_OFF(AresQuoteIn, c_entropy_size),
                                               ARES_OFF(AresQuoteIn, c_alpha),
                                               ARES_OFF(AresQuoteIn, spread_multiplier),
-                                              ARES_OFF(AresQuoteIn, size_multiplier)});
+                                              ARES_OFF(AresQuoteIn, size_multiplier),
+                                              ARES_OFF(AresQuoteIn, n_states)});
         case ARES_STRUCT_QUOTE_OUT:
             return write_layout<AresQuoteOut>(
                 out, n,
@@ -166,6 +210,18 @@ int ares_load_params(void* h, const char* params_json) {
         std::string why;
         const int st = engine(h)->load_params(p, &why);
         return st == ARES_OK ? st : fail(st, why);
+    });
+}
+
+int ares_on_depth(void* h, int64_t ts_ns, int replace, const double* bid_px, const double* bid_qty, int n_bid,
+                  const double* ask_px, const double* ask_qty, int n_ask) {
+    if (h == nullptr || (n_bid > 0 && (bid_px == nullptr || bid_qty == nullptr)) ||
+        (n_ask > 0 && (ask_px == nullptr || ask_qty == nullptr)))
+        return fail(ARES_ERR_NULL, "NULL argument");
+    if (n_bid < 0 || n_ask < 0) return fail(ARES_ERR_VALIDATION, "negative level count");
+    return guarded([&] {
+        engine(h)->on_depth(ts_ns, replace != 0, bid_px, bid_qty, n_bid, ask_px, ask_qty, n_ask);
+        return ARES_OK;
     });
 }
 
@@ -262,11 +318,69 @@ void ares_resume(void* h) {
     });
 }
 
-int ares_sim_run(const AresEvents* ev, const char* config_json, const char* params_json, AresSimResult* out) {
-    if (ev == nullptr || config_json == nullptr || params_json == nullptr || out == nullptr)
+int ares_sim_run(const AresEvents* ev, const char* config_json, const char* params_json, const char* sim_json,
+                 AresSimBuffers* buf, AresSimResult* out) {
+    if (ev == nullptr || config_json == nullptr || params_json == nullptr || sim_json == nullptr || out == nullptr)
         return fail(ARES_ERR_NULL, "NULL argument");
-    out->status = ARES_ERR_NOT_IMPLEMENTED;
-    return fail(ARES_ERR_NOT_IMPLEMENTED, "ares_sim_run arrives with the simulator milestone");
+    *out = AresSimResult{};
+    const int st = guarded([&] {
+        const ares::EngineConfig cfg = ares::parse_config(ares::json::parse(config_json));
+        const ares::Params params = ares::parse_params(ares::json::parse(params_json));
+        const ares::SimConfig sc = ares::parse_sim_config(ares::json::parse(sim_json));
+        const ares::EventColumns cols{ev->n, ev->ts_ns, ev->kind, ev->side, ev->px_usdt, ev->qty_btc};
+        ares::SimSinks sinks;
+        if (buf != nullptr && buf->fills != nullptr && buf->fills_cap > 0) {
+            sinks.fill = [&](const ares::ExecFill& f) {
+                if (out->n_fills_written >= buf->fills_cap) return;
+                AresFill& o = buf->fills[out->n_fills_written++];
+                o.ts_ns = f.ts_ns;
+                o.order_id = f.order_id;
+                o.px_usdt = f.px_usdt;
+                o.qty_btc = f.qty_btc;
+                o.fee_usdt = f.fee_usdt;
+                o.mid_usdt = f.mid_usdt;
+                o.limit_px_usdt = f.limit_px_usdt;
+                o.queue_ahead_btc = f.queue_ahead_btc;
+                o.side = f.side == ares::Side::Buy ? 1 : -1;
+                o.liquidity = f.liquidity;
+                o.cause = f.cause;
+                o.regime = f.regime;
+            };
+        }
+        if (buf != nullptr && buf->equity != nullptr && buf->equity_cap > 0) {
+            sinks.equity = [&](const ares::EquityPoint& e) {
+                if (out->n_equity_written >= buf->equity_cap) return;
+                AresEquityPoint& o = buf->equity[out->n_equity_written++];
+                o.ts_ns = e.ts_ns;
+                o.equity_usdt = e.equity_usdt;
+                o.cash_usdt = e.cash_usdt;
+                o.inventory_btc = e.inventory_btc;
+                o.mid_usdt = e.mid_usdt;
+            };
+        }
+        const ares::SimSummary s = ares::run_backtest(cols, cfg, params, sc, sinks);
+        out->pnl_usdt = s.pnl_usdt;
+        out->fees_usdt = s.fees_usdt;
+        out->max_drawdown = s.max_drawdown;
+        out->final_inventory_btc = s.final_inventory_btc;
+        out->final_cash_usdt = s.final_cash_usdt;
+        out->final_mid_usdt = s.final_mid_usdt;
+        out->volume_btc = s.volume_btc;
+        out->max_abs_inventory_btc = s.max_abs_inventory_btc;
+        out->n_fills = s.n_fills;
+        out->n_maker_fills = s.n_maker_fills;
+        out->n_taker_fills = s.n_taker_fills;
+        out->n_orders = s.n_orders;
+        out->n_cancels = s.n_cancels;
+        out->n_post_only_rejects = s.n_post_only_rejects;
+        out->n_rate_limited = s.n_rate_limited;
+        out->n_decisions = s.n_decisions;
+        out->n_events = s.n_events;
+        out->killed = s.killed ? 1 : 0;
+        return ARES_OK;
+    });
+    out->status = st;
+    return st;
 }
 
 double ares_reservation(double s_usdt, double q_btc, double gamma_per_usdt, double sigma_usdt_per_sqrt_s,
@@ -287,7 +401,8 @@ int ares_compute_quotes(const AresQuoteIn* in, AresQuoteOut* out) {
     return guarded([&] {
         ares::MarketInputs m{in->s, in->q, in->sigma_live, in->best_bid, in->best_ask};
         ares::RegimeInputs r;
-        for (int i = 0; i < 3; ++i) {
+        r.n = in->n_states;
+        for (int i = 0; i < ARES_MAX_REGIMES; ++i) {
             r.pi[i] = in->pi[i];
             r.sigma_bps[i] = in->sigma_bps[i];
             r.k[i] = in->k[i];

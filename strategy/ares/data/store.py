@@ -1,7 +1,9 @@
 """One compressed columnar file per recorded day.
 
     data/clean/<SYMBOL>/<DATE>.npz          book_* columns (one row per applied depth
-                                            event, top K levels) and trade_* columns
+                                            event, top K levels), trade_* columns and the
+                                            synced_* intervals (receive time, ms) in which
+                                            the book was continuous
     data/reports/<SYMBOL>/<DATE>.quality.json
 
 Compressed numpy archives keep the pipeline dependency-free; every array is a
@@ -61,6 +63,8 @@ def save_day(path: Path, day: DayData) -> None:
         trade_price=day.trade_px,
         trade_qty=day.trade_qty,
         trade_buyer_maker=day.trade_buyer_maker,
+        synced_start_ms=np.asarray([a for a, _ in day.synced_intervals], dtype=np.int64),
+        synced_end_ms=np.asarray([b for _, b in day.synced_intervals], dtype=np.int64),
     )
 
 

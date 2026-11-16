@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ares-xts/sim/1",
+  "title": "ARES-XTS backtest simulator settings",
+  "description": "How the simulated exchange behaves in ares_sim_run (engine/include/ares/simulator.hpp). Validated by Python (ares/backtest/mm_backtest.py) and C++ (parse_sim_config). Latencies are one-way: an order sent at t reaches the matching engine at t + place_latency_ms; its acknowledgement or fill reaches the strategy report_latency_ms after the event at the exchange. 150 ms is the design's figure for quoting from Nairobi.",
+  "type": "object",
+  "required": ["schema", "place_latency_ms", "cancel_latency_ms", "report_latency_ms", "decision_interval_ms", "exchange_orders_per_10s", "flatten_on_kill", "equity_sample_ms"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": 1 },
+    "place_latency_ms": { "type": "number", "minimum": 0, "maximum": 60000 },
+    "cancel_latency_ms": { "type": "number", "minimum": 0, "maximum": 60000 },
+    "report_latency_ms": { "type": "number", "minimum": 0, "maximum": 60000 },
+    "decision_interval_ms": { "type": "number", "minimum": 0, "maximum": 60000, "description": "minimum event time between two quote decisions; 0 decides after every book or regime event" },
+    "exchange_orders_per_10s": { "type": "integer", "minimum": 1, "description": "exchange order-rate limit (Binance spot: 50 per 10 s); cancels do not count" },
+    "flatten_on_kill": { "type": "boolean", "description": "send the kill switch's flattening market order" },
+    "equity_sample_ms": { "type": "number", "exclusiveMinimum": 0, "description": "spacing of the equity curve written to the output buffer" }
+  }
+}

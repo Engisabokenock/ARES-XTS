@@ -95,7 +95,7 @@ Implemented in C++ (`engine/include/ares/features.hpp`) so research replay and l
 
 ## 5. Regime model: jump-diffusion HMM
 
-A three-state HMM labels every 100 ms interval as **calm**, **volatile** or **liquidation** and outputs the probability of each, π_t.
+An HMM labels every 100 ms interval with a regime (three in the design: **calm**, **volatile**, **liquidation**) and outputs the probability of each, π_t. The number of regimes K ∈ {2, 3, 4} is chosen by out-of-sample likelihood on held-out days (`python -m ares fit`); states are sorted by volatility and the last one is the liquidation regime the pull rule applies to.
 
 - Observations: x_t = microprice log-return over one interval, in bps, Δt = 0.1 s.
 - Hidden states: z_t ∈ {0, 1, 2}, transition matrix A, A_ij = P(z_{t+1} = j | z_t = i).
@@ -468,23 +468,29 @@ ARES-XTS/
 ├── engine/                       C++17 hot path (Layers 1, 5, 6)
 │   ├── CMakeLists.txt            ✓
 │   ├── include/ares/
-│   │   ├── orderbook.hpp         ✓ price levels, best bid/ask, sweep
+│   │   ├── orderbook.hpp         ✓ flat sorted arrays per side, best bid/ask, sweep
 │   │   ├── features.hpp          ✓ multi-level OFI, microprice, imbalance, σ
 │   │   ├── hawkes.hpp            ✓ O(1) intensities, toxicity ratio
 │   │   ├── quoting.hpp           ✓ Avellaneda–Stoikov, blending, entropy, pulls
 │   │   ├── portfolio.hpp         ✓ inventory, entry, PnL, fees
 │   │   ├── risk.hpp              ✓ limits, continuous monitoring, kill switch
-│   │   ├── hjb_table.hpp, quote_manager.hpp, unwind.hpp, simulator.hpp,
-│   │   └── params.hpp, shm_regime.hpp
+│   │   ├── params.hpp            ✓ parameter file schema 2: parse + the rules JSON Schema cannot express
+│   │   ├── quote_manager.hpp     ✓ rounding, post-only, fee floor, min size, staleness, exposure cap, cancel/replace
+│   │   ├── simulator.hpp         ✓ simulated exchange (queue, latency, fees, rate limits) + whole-day runner
+│   │   └── hjb_table.hpp, unwind.hpp, shm_regime.hpp
 │   ├── src/capi.cpp              ✓ C interface loaded by Python
 │   ├── tests/test_engine.cpp     ✓
-│   └── bench/
+│   └── bench/                    ✓ bench_features.cpp, std::map baseline book
 ├── strategy/                     Python research + regime brain (Layers 2–4)
 │   ├── pyproject.toml            ✓
 │   ├── ares/
-│   │   ├── __main__.py           ✓ CLI: convert, quality
+│   │   ├── __main__.py           ✓ CLI: convert, quality, fit, backtest
+│   │   ├── calibration.py        ✓ `fit`: state selection, starts, final fit, fill curves, crash test, parameter file + report
 │   │   ├── core/engine.py        ✓ ctypes bridge to the C++ library
+│   │   ├── features/reference.py ✓ readable Python twins of every C++ feature
 │   │   ├── data/
+│   │   │   ├── observations.py   ✓ 100 ms returns per synced stretch, taker orders and their reach
+│   │   │   ├── synthetic.py      ✓ recorded days from known parameters; integer-only golden day
 │   │   │   ├── ndjson.py         ✓ recordings reader (multi-member, truncated tail) → event arrays
 │   │   │   ├── replay.py         ✓ independent book-sync replay, time accounting, checkpoint verification
 │   │   │   ├── store.py          ✓ one columnar file per day (.npz)
@@ -494,13 +500,19 @@ ARES-XTS/
 │   │   │   ├── entropy.py        ✓ normalised regime entropy
 │   │   │   ├── hawkes.py         ✓ simulation, likelihood, constrained fit, residual tests
 │   │   │   ├── evt.py            ✓ GPD fit, VaR, CVaR, Kupiec test
-│   │   │   ├── hsmm.py, changepoint.py, particle.py, fills.py, direction.py
+│   │   │   ├── fills.py          ✓ k and A per regime from taker reaches (weighted least squares)
+│   │   │   ├── hsmm.py, changepoint.py, particle.py, direction.py
 │   │   ├── control/
 │   │   │   ├── avellaneda.py     ✓ Python reference of the C++ quote formula
 │   │   │   └── hjb.py, objective.py
-│   │   ├── execution/            queue_reactive.py, markout.py, almgren_chriss.py, impact.py
+│   │   ├── execution/
+│   │   │   ├── markout.py        ✓ markouts per horizon and regime, ε
+│   │   │   └── queue_reactive.py, almgren_chriss.py, impact.py
+│   │   ├── backtest/
+│   │   │   ├── mm_backtest.py    ✓ day -> events -> ares_sim_run -> report; CLI `backtest`
+│   │   │   └── pnl_split.py      ✓ spread, adverse selection, fees, inventory (exact)
 │   │   ├── adaptive/             model_health.py, drift_detection.py, online_calibration.py
-│   │   ├── backtest/, simulation/, live/, api/, reinforcement/, research_lab/
+│   │   ├── simulation/, live/, api/, reinforcement/, research_lab/
 │   │   └── validation/
 │   │       ├── walk_forward.py   ✓ purged, embargoed splits
 │   │       ├── bootstrap.py      ✓ block bootstrap intervals
@@ -544,7 +556,7 @@ About 12 weeks for one developer to take the core live at minimum size, then abo
 ### Phase 0 — Foundation
 
 - [x] C++: order book, multi-level features, portfolio, risk manager with continuous monitoring
-- [ ] C++: execution simulator and backtester
+- [x] C++: execution simulator and backtester (M4)
 - [x] C++: Avellaneda–Stoikov quotes with regime blending, entropy, inventory cap, fee floor and quote pulling, tested against the closed form
 - [x] Python: jump-diffusion HMM with Baum–Welch and online filter, parameter-recovery tests
 - [x] C++: HMM forward/backward recursions behind the C interface (full day: 0.23 s instead of 11 s), Python loops kept as the reference and fallback
@@ -570,30 +582,94 @@ Goal: the recorder runs 24/7 from day one, and every recorded day can be replaye
 - [x] Tests: rotation with a fake clock; record → load round-trip identical; injected gap flagged; replay reproduces every checkpoint
 - [x] Python: mark high-volatility windows for stress tests
 - [x] C++: 10-level OFI matched price by price (withdrawals −v, levels leaving the view ignored)
-- [ ] Python reference of the features and C++/Python equivalence test
+- [x] Python reference of the features and C++/Python equivalence test (moved into M2, below)
 
 Done when: 7 consecutive days recorded with under 0.1% of time in gaps, and replay matches every checkpoint (`python -m ares quality`). The design's original phase-1 gate (14 days including one high-volatility event) is still reported alongside.
 
+### M2 — Engine split and multi-level features (weeks 2–3)
+
+Goal: the C++ engine in its production shape, behind the frozen C interface.
+
+- [x] Engine split into `orderbook.hpp`, `features.hpp`, `portfolio.hpp`, `risk.hpp` (plus `quoting.hpp`, `hawkes.hpp`, `hmm.hpp`, `engine.hpp`)
+- [x] `capi.cpp` implements the `ares_*` contract; Python calls only `ares_*` (no `bc_*` functions exist in this repo, so there are no shims to delete)
+- [x] `features.hpp`: 10-level OFI matched price by price (withdrawals −v, levels leaving the view ignored), microprice, depth imbalance, EWMA σ in USDT/√s; allocation-free per event
+- [x] Order book on one flat sorted array per side, best price at the back; the std::map book is kept in `engine/bench/map_orderbook.hpp` as the baseline
+- [x] `strategy/ares/features/reference.py`: readable Python twins of every feature
+- [x] `engine/bench/bench_features.cpp` (`make bench`; registered with ctest in Release with `--check`)
+- [x] Property tests: random valid updates never cross the book and leave the flat book identical to the map book; mirroring the book negates OFI and imbalance and reflects the microprice (C++ and, with hypothesis, Python)
+- [x] C++ vs Python equivalence to 1e-9: 20 000-state synthetic stream in every run; a recorded hour with `ARES_EQUIV_RECORDING=<raw .ndjson.gz>` (exact agreement on an hour from the mock exchange)
+- [x] Per-event features on the live path: `ares_on_depth` applies one exchange depth message in a single call and updates the features at its timestamp (ABI 4); `ares_on_book` remains for single levels, with features caught up at `ares_decide`
+- [x] Resyncs and invalid books break continuity: no OFI or return is computed across a snapshot (`replace=1`), an `ares_on_clear`, or an invalid book; the EWMAs keep their history
+- [x] Engine book capped at 1000 levels a side (`OrderBook::set_max_levels`), which bounds the cost of deep inserts
+- [ ] Equivalence on a recorded hour of real BTCUSDT data (needs the recorder running)
+- [ ] Live runner calls `ares_on_depth` once per depth message, with `replace=True` on each REST snapshot
+
+Benchmark (WSL Ubuntu 24.04, GCC 13.3, -O3; 2 M ops on a 5000-level-a-side synthetic BTCUSDT stream, per-op timing includes the clock read):
+
+| | median | p99 | throughput |
+| --- | --- | --- | --- |
+| std::map book: one level update | 90 ns | 441 ns | 86 ns |
+| flat book: one level update | 70 ns | 712 ns | 76 ns |
+| std::map book: update + top-10 read | 241 ns | 672 ns | 259 ns |
+| flat book: update + top-10 read | 90 ns | 792 ns | 100 ns |
+| **flat book: update + all features** | **201 ns** | 891 ns | 212 ns |
+
+The flat book wins where the hot path spends its time, reading the top levels on every event (2.6×). Uncapped, it is worse at p99, where an insert far from the touch shifts a long array. The engine therefore caps the book at 1000 levels a side. On Windows/MinGW (100 ns clock), the same benchmark measured: capped book update, median 100 ns and p99 200 ns (900 ns uncapped); capped book update + features, median 200 ns and p99 400 ns (900 ns uncapped). The stream's mix of near and deep updates is a guess, so rerun on a real recording before relying on the p99.
+
+Done when: equivalence passes on real data (open), the benchmark is in budget (201 ns against 2 µs), and Python calls only `ares_*` functions (done).
+
+### M3 — Regime model and parameter file (weeks 3–4)
+
+Goal: parameter file v1, fitted on real data and readable by both languages.
+
+- [x] `models/regime.py` — Baum–Welch from sufficient statistics over many continuous stretches (one segment in memory at a time, never a return across a gap); K ∈ {2, 3, 4} chosen by out-of-sample likelihood on held-out days; multi-start identifiability
+- [x] `models/entropy.py` — normalised regime entropy H/ln K, for any K (Python and C++)
+- [x] `models/fills.py` — k and A per regime from taker orders: survival rate of reach distances, weighted least squares on log-rates, orders weighted by the smoothed regime probabilities; the exponential maximum-likelihood estimate reported as a shape check (the survival model comes in M11)
+- [x] `data/observations.py` — 100 ms microprice returns per synced stretch in exchange time; taker orders grouped from aggTrades with their reach from the mid before them; daily files now keep their synced intervals
+- [x] `core/params.py` and `engine/include/ares/params.hpp` — write (versioned `<date>_v<N>.json`, never overwritten), validate (JSON Schema + the rules it cannot express, identically on both sides) and load; parameter file **schema 2** (2–4 states)
+- [x] CLI: `python -m ares fit --from 2026-11-09 --to 2026-12-02` writes `config/params/<date>_v<N>.json` and `data/reports/params/<version>.md/.json` (selection table, starts, regimes, fill curves, crash test, gates); exit 0 when the historical validation passes, 3 when a gate fails
+- [x] Filter step: 20 µs per 100 ms step in Python (target 50 µs; tested), so no C++ port was needed
+- [x] Tests: emission and recovery (already passing, and still passing on the refactored estimator); schema round trip C++ ↔ Python (the example, 2- and 4-state files and a freshly fitted file load in both, 24 invalid fixtures rejected by both); identifiability, 20 starts: those reaching the best likelihood agree on every volatility within 2%; crash test on the marked high-volatility windows; end-to-end fit on synthetic days recovers K, σ, k and A
+- [ ] Run on the real recordings 2026-11-09 → 2026-12-02 (the window ends after today; needs the recorder's files converted with `python -m ares convert`)
+
+Validation block: a freshly fitted file carries `dsr 0`, `pbo 1` and the report path, so the live loop refuses it until the backtest gates (§17) write real numbers; the backtester and both engines load it offline.
+
+Done when: parameter file v1 loads in both languages (done, tested on synthetic recordings) and the HMM passes historical validation on the real window (open: data).
+
+### M4 — Market-making simulator and backtest (weeks 4–6)
+
+Goal: a backtest of passive quoting that can be trusted.
+
+- [x] `simulator.hpp` — resting orders with queue position (join the back; trades at the price consume the queue FIFO; other volume leaving the level is taken proportionally), fills on trade-through, queue depletion and book crossing, partial fills, separate latency for place, cancel and reports (an order can fill while its cancel travels), maker and taker fees (rebates allowed), exchange rate limit, post-only rejection, market orders sweep the book
+- [x] `quote_manager.hpp` — tick rounding away from the mid, cancel/replace tolerance, post-only (never crosses), fee floor on the actual pair, minimum size and notional, staleness guard, exposure cap (inventory + every open order, cancels in flight included, never beyond q_max), never cancels an unacknowledged order, one flattening order at a time
+- [x] `risk.hpp` — takes the model-health level (red pulls, stop kills, latched), reports why it pulled; cancel-all path; kill-switch flattening order
+- [x] `ares_sim_run` — whole-day backtest in one C++ call (ABI 5): fills and an equity curve into caller buffers, 21 summary fields
+- [x] `backtest/mm_backtest.py` and `backtest/pnl_split.py` — events from a daily file (book diffs, trades, causal regime vector every 100 ms), the run, PnL split into spread captured, adverse selection, fees and inventory (exact identity, residual ~1e-12 USDT); CLI `python -m ares backtest --day <date>`
+- [x] `execution/markout.py` — markouts at 1/5/30 s, per regime, size-weighted, censored at the end of data; ε = maker fee + expected adverse move
+- [x] Tests: simulator invariants as property tests (hypothesis, random streams, latencies, rate limits, fees): cash + inventory conserved, no fill worse than its limit, no fill before the queue ahead is consumed, resting orders only ever fill as maker, exposure cap holds at every sample; golden replay (an integer-only day with fixed parameters gives a bit-identical PnL, per-platform golden file); the three sanity checks (zero-fee zero-latency run equals the hand-computed PnL; an absurdly wide spread fills nothing while a one-tick spread is run over by informed flow; the PnL split adds up); C++ unit tests of every queue, latency, rate-limit and fee rule
+
+Done when: sanity checks pass (done), a one-day backtest runs in under 60 seconds (done: a synthetic 24-hour day at 10 levels, 36.8 M events, 17.6 s end to end on a laptop Ryzen 5 4650U — 14.0 s building events in Python, 3.4 s in the C++ simulator; test budget 60 s), and the PnL split sums exactly (done).
+
 ### Phase 2 — Regime model and parameters (weeks 3–4)
 
-- [ ] Fit the HMM on real data; choose 2, 3 or 4 states by out-of-sample likelihood
+- [ ] Fit the HMM on real data; choose 2, 3 or 4 states by out-of-sample likelihood — *tool built and tested (M3); real window pending*
 - [x] Regime entropy (Python and C++)
-- [ ] 100 ms filter wired into the live runner
-- [ ] k and A estimator from trades, per regime
+- [ ] 100 ms filter wired into the live runner — *filter step 20 µs; live runner pending*
+- [x] k and A estimator from trades, per regime
 - [ ] Live volatility in USDT/√s, regime-floored
-- [ ] One versioned parameter file read by both sides
+- [x] One versioned parameter file read by both sides
 
 Exit gate: HMM passes historical validation and the crash test; k fit quality reported per regime.
 
 ### Phase 3 — Quoting and the market-making simulator (weeks 5–7)
 
-- [ ] C++: queue-position fill model; fees, latency, rate limits in the simulator
-- [ ] C++: quote manager (cancel/replace tolerance, post-only, fee floor, staleness guard)
-- [ ] Python: market-making backtest with PnL split
+- [x] C++: queue-position fill model; fees, latency, rate limits in the simulator
+- [x] C++: quote manager (cancel/replace tolerance, post-only, fee floor, staleness guard)
+- [x] Python: market-making backtest with PnL split
 - [ ] Python: CVaR-penalised robust objective; tune γ, τ, pull threshold on validation only
 - [x] Python: trial registry, DSR, PBO and block-bootstrap reports (library)
-- [ ] Python: the three sanity checks
-- [ ] Python: queue-reactive fill model and markouts; ε = maker fee + expected markout
+- [x] Python: the three sanity checks
+- [ ] Python: queue-reactive fill model and markouts; ε = maker fee + expected markout — *markouts and ε done; queue-reactive model pending*
 - [ ] Python: adversarial simulator (eight scenarios, min-max test)
 
 Exit gate: go/no-go gates 1 and 2.
@@ -636,7 +712,7 @@ The design document describes Phase 0 as already built in an earlier session, bu
 
 | Component | Language | State |
 | --- | --- | --- |
-| Order book, multi-level features, portfolio, risk manager | C++ | Built, unit-tested |
+| Order book (flat arrays), multi-level features, portfolio, risk manager | C++ + Python feature reference | Built; property tests, 1e-9 C++/Python feature equivalence, benchmark 201 ns median per update + features |
 | Avellaneda–Stoikov with blending, entropy, cap, fee floor, pull | C++ + Python reference | Built, tested against the closed form; C++/Python equivalence test |
 | Hawkes online intensities and toxicity | C++ | Built, unit-tested |
 | Jump-diffusion HMM: exact Poisson emission, Baum–Welch (ECM), filters, simulator, standard errors, multi-start, state selection | Python | Built; 29 tests covering recovery, transitions, unseen-transition floor, jump intensities, out-of-sample classification, stability, robustness |
@@ -646,9 +722,11 @@ The design document describes Phase 0 as already built in an earlier session, bu
 | Recorder: book sync, reconnecting stream, daily gzip files, 10-minute checkpoints, offline mock exchange | TypeScript | Built, tested; live mainnet runs clean (0 gaps, 0 crossed, 0 missing trades, 7/7 checkpoints matched) |
 | Recorder deployment: Docker image + compose, systemd units, nightly backup | Docker, bash | Image built and run live with a clean SIGTERM stop; backup script run against a local remote. Not yet on a server |
 | Data pipeline: event arrays, independent sync replay, checkpoint verification, columnar files, quality report, M1 gate | Python | Built, tested, including end-to-end tests against the TypeScript recorder |
-| M0 contracts: C ABI v3 (engine behind it, HMM recursions), wire protocol v1, parameter file schema 1, dashboard API v1 | All | Built; each side tested against shared fixtures, plus a live Python ↔ TypeScript wire session |
+| Contracts: C ABI v5 (engine, HMM recursions, K-state quotes, whole-day simulator), wire protocol v1, parameter file schema 2 (2–4 states), dashboard API state v2 / params v1 | All | Built; each side tested against shared fixtures, plus a live Python ↔ TypeScript wire session |
 | M0 tooling: Makefile, CI workflow, -Werror, ASan/UBSan, clang-format/tidy, ruff, mypy strict, eslint/prettier, uv lock | All | `make ci` green on a fresh copy under Linux (WSL Ubuntu 24.04, GCC 13.3) |
-| Simulator (`ares_sim_run`), backtester, direction model, live runner | C++/Python | Not started (`ares_sim_run` returns `ARES_ERR_NOT_IMPLEMENTED`) |
+| Regime fit on recordings (`python -m ares fit`), fill curves per regime, parameter file v1 writer, regime report | Python + C++ loader | Built; end-to-end on synthetic recordings (recovers K, σ, k, A; file loads in both engines); real window pending |
+| Market-making simulator (`ares_sim_run`), quote manager, backtest with PnL split and markouts | C++ + Python | Built; property tests, golden replay, the three sanity checks, 24-hour day (36.8 M events) in 17.6 s |
+| Direction model, live runner | Python | Not started |
 | Gateway order execution, dashboard charts | TypeScript | Not started (wire link and API client exist) |
 
 ## 23. Quick start
@@ -680,6 +758,8 @@ npm run record -- --venue mock --duration-s 60              # offline mock excha
 cd ../strategy
 python -m ares convert                                      # data/raw -> data/clean/<SYMBOL>/<date>.npz + data/reports/
 python -m ares quality                                      # summary table + M1 gate -> data/reports/quality_summary.md
+python -m ares fit --from 2026-11-09 --to 2026-12-02        # parameter file v1 -> config/params/<date>_v<N>.json + data/reports/params/
+python -m ares backtest --day 2026-11-10                    # C++ backtest of one day -> data/reports/backtest/
 ```
 
 Each recording line is one JSON record: `meta`, `depth`, `trade`, `snapshot` (REST, or the local book at each UTC rotation), `checkpoint` (REST, every 10 minutes, never applied to the book), `gap` and `status` (start, stop, connect, disconnect, watchdog, synced, error). The Python replay re-runs Binance's sync rules from the file alone, accounts for every millisecond as synced or lost (startup, gap, disconnect, stale, stopped), and rebuilds the book at each checkpoint's update id to compare the top 100 levels per side. Deployment: [deploy/README.md](deploy/README.md).

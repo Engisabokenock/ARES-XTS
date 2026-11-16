@@ -2,6 +2,7 @@
 #
 #   make build test        build everything, run every test
 #   make lint              clang-format, clang-tidy, ruff, mypy, eslint, prettier, tsc
+#   make bench             order book + feature benchmark (std::map baseline, 2 µs budget)
 #   make sanitize          Debug build with AddressSanitizer + UBSan, C++ tests
 #   make ci                what CI runs: build, lint, test, sanitize
 #
@@ -27,11 +28,11 @@ else
   TIDY_ARGS := --extra-arg=--gcc-install-dir=$(patsubst %/,%,$(dir $(shell $(CXX) -print-libgcc-file-name)))
 endif
 
-CPP_FILES := $(shell find engine/include engine/src engine/tests -type f -size +0 \( -name '*.hpp' -o -name '*.h' -o -name '*.cpp' \) | sort)
+CPP_FILES := $(shell find engine/include engine/src engine/tests engine/bench -type f -size +0 \( -name '*.hpp' -o -name '*.h' -o -name '*.cpp' \) | sort)
 CPP_UNITS := $(filter %.cpp,$(CPP_FILES))
 PY_ENV := ARES_ENGINE_LIB=$(ENGINE_LIB) ARES_REQUIRE_ENGINE=1
 
-.PHONY: help build build-cpp build-py build-ts test test-cpp test-py test-py-fast test-ts check-tests \
+.PHONY: help build build-cpp build-py build-ts bench test test-cpp test-py test-py-fast test-ts check-tests \
         lint lint-cpp lint-py lint-ts sanitize format ci clean
 
 help:
@@ -64,6 +65,9 @@ test-py:
 
 test-py-fast:
 	cd strategy && $(PY_ENV) $(UV) run --locked pytest -q -m "not slow"
+
+bench: build-cpp
+	$(BUILD)/bench_features
 
 test-ts:
 	cd gateway && $(NPM) test

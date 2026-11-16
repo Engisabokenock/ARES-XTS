@@ -7,10 +7,11 @@
     "tick_usdt": 0.01,
     "lot_btc": 0.00001,
     "maker_fee_rate": 0.00075,
-    "taker_fee_rate": 0.00075
+    "taker_fee_rate": 0.00075,
+    "min_notional_usdt": 5
   },
   "account": { "start_cash_usdt": 1000 },
-  "quoting": { "quote_size_btc": 0.0001, "entropy_shrink": 0.0 },
+  "quoting": { "quote_size_btc": 0.0001, "entropy_shrink": 0.0, "replace_tolerance_ticks": 1 },
   "features": {
     "levels": 10,
     "ofi_level_decay": 0.7,

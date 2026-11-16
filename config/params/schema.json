@@ -1,21 +1,21 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "ares-xts/params/1",
+  "$id": "ares-xts/params/2",
   "title": "ARES-XTS fitted parameter file",
-  "description": "Contract 3. Every fitted number. Validated by Python (jsonschema + the semantic rules in ares/core/params.py) and C++ (ares/config.hpp) before use. Rows of hmm.A must also sum to 1 (checked by both, not expressible here).",
+  "description": "Contract 3, schema 2. Every fitted number. Validated by Python (jsonschema + the semantic rules in ares/core/params.py) and C++ (ares/params.hpp) before use. Two rules JSON Schema cannot express are checked by both: every per-state array has the same length K (2 to 4 states; K = len(hmm.sigma)) and hmm.A is K x K, and each row of hmm.A sums to 1 (within 1e-6). States are sorted by hmm.sigma: state 0 is the calmest and state K-1 the most violent (the liquidation regime the pull threshold applies to).",
   "type": "object",
   "required": ["schema", "version", "symbol", "fitted_on", "hmm", "fills", "quoting", "risk", "validation"],
   "$defs": {
     "prob": { "type": "number", "minimum": 0, "maximum": 1 },
-    "row3": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "$ref": "#/$defs/prob" } },
-    "real3": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
-    "pos3": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number", "exclusiveMinimum": 0 } },
-    "nonneg3": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number", "minimum": 0 } },
+    "row": { "type": "array", "minItems": 2, "maxItems": 4, "items": { "$ref": "#/$defs/prob" } },
+    "realK": { "type": "array", "minItems": 2, "maxItems": 4, "items": { "type": "number" } },
+    "posK": { "type": "array", "minItems": 2, "maxItems": 4, "items": { "type": "number", "exclusiveMinimum": 0 } },
+    "nonnegK": { "type": "array", "minItems": 2, "maxItems": 4, "items": { "type": "number", "minimum": 0 } },
     "pos4": { "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "number", "exclusiveMinimum": 0 } },
     "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" }
   },
   "properties": {
-    "schema": { "const": 1 },
+    "schema": { "const": 2 },
     "version": { "type": "string", "minLength": 1 },
     "symbol": { "type": "string", "minLength": 1 },
     "fitted_on": {
@@ -28,21 +28,23 @@
       "required": ["dt_s", "A", "mu", "sigma", "lam", "muJ", "sigJ"],
       "properties": {
         "dt_s": { "type": "number", "exclusiveMinimum": 0 },
-        "A": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "$ref": "#/$defs/row3" } },
-        "mu": { "$ref": "#/$defs/real3", "description": "drift, bps/s" },
-        "sigma": { "$ref": "#/$defs/pos3", "description": "diffusive volatility, bps/sqrt(s)" },
-        "lam": { "$ref": "#/$defs/nonneg3", "description": "jump intensity, 1/s" },
-        "muJ": { "$ref": "#/$defs/real3", "description": "mean log-jump, bps" },
-        "sigJ": { "$ref": "#/$defs/pos3", "description": "log-jump spread, bps" },
-        "jump_model": { "enum": ["poisson", "first_order"] }
+        "A": { "type": "array", "minItems": 2, "maxItems": 4, "items": { "$ref": "#/$defs/row" } },
+        "mu": { "$ref": "#/$defs/realK", "description": "drift, bps/s" },
+        "sigma": { "$ref": "#/$defs/posK", "description": "diffusive volatility, bps/sqrt(s); sorted ascending" },
+        "lam": { "$ref": "#/$defs/nonnegK", "description": "jump intensity, 1/s" },
+        "muJ": { "$ref": "#/$defs/realK", "description": "mean log-jump, bps" },
+        "sigJ": { "$ref": "#/$defs/posK", "description": "log-jump spread, bps" },
+        "pi0": { "$ref": "#/$defs/nonnegK", "description": "optional start distribution of the live filter; sums to 1" },
+        "jump_model": { "enum": ["poisson", "first_order"] },
+        "labels": { "type": "array", "minItems": 2, "maxItems": 4, "items": { "type": "string", "minLength": 1 } }
       }
     },
     "fills": {
       "type": "object",
       "required": ["k", "A"],
       "properties": {
-        "k": { "$ref": "#/$defs/pos3", "description": "liquidity density per regime, 1/USDT" },
-        "A": { "$ref": "#/$defs/pos3", "description": "fill arrival rate at the touch per regime, 1/s" }
+        "k": { "$ref": "#/$defs/posK", "description": "liquidity density per regime, 1/USDT" },
+        "A": { "$ref": "#/$defs/posK", "description": "fill arrival rate at the touch per regime, 1/s" }
       }
     },
     "quoting": {
@@ -73,6 +75,10 @@
         "dsr": { "$ref": "#/$defs/prob" },
         "pbo": { "$ref": "#/$defs/prob" }
       }
+    },
+    "fit": {
+      "type": "object",
+      "description": "Optional provenance of the fit (selection table, multi-start agreement, fill-curve quality). Informational: the engine ignores it."
     },
     "hawkes": {
       "type": "object",

@@ -9,11 +9,12 @@ from ares.models import regime as R
 
 
 def _random_case(rng):
-    pi = rng.dirichlet([1.0, 1.0, 0.6])
+    k_states = int(rng.choice([2, 3, 4]))  # parameter files carry 2 to 4 regimes
+    pi = rng.dirichlet([1.0] * (k_states - 1) + [0.6])
     reg = AS.RegimeInputs(
         pi=pi.tolist(),
-        sigma_bps=sorted(rng.uniform(0.2, 25.0, 3).tolist()),
-        k=rng.uniform(0.05, 5.0, 3).tolist(),
+        sigma_bps=sorted(rng.uniform(0.2, 25.0, k_states).tolist()),
+        k=rng.uniform(0.05, 5.0, k_states).tolist(),
         alpha=float(rng.uniform(-1.5, 1.5)),
     )
     s = float(rng.uniform(1_000.0, 120_000.0))
@@ -64,6 +65,13 @@ def test_quotes_agree_on_random_inputs(library):
     assert {AS.QUOTE_OK, AS.PULLED_LIQUIDATION} <= reasons  # both main paths exercised
 
 
+def test_quotes_agree_on_malformed_regime_inputs(library):
+    m, reg, cfg = _random_case(np.random.default_rng(7))
+    for bad in (AS.RegimeInputs([0.2] * 5, [1.0] * 5, [1.0] * 5), AS.RegimeInputs([1.0, 0.0], [1.0], [1.0, 1.0])):
+        assert AS.compute_quotes(m, bad, cfg).reason == AS.BAD_INPUT
+        assert library.compute_quotes(m, bad, cfg).reason == AS.BAD_INPUT
+
+
 def test_feature_engine_through_ctypes(library):
     fe = library.feature_engine(levels=2, ofi_level_decay=0.5)
     bids = np.array([[100.0, 2.0], [99.0, 3.0]])
@@ -107,3 +115,112 @@ def test_hmm_fit_is_the_same_with_and_without_the_engine(library, monkeypatch):
 def test_hmm_engine_rejects_a_step_no_state_explains(library):
     with pytest.raises(EngineError, match="zero likelihood"):
         library.hmm_forward(np.array([[0.0, 1.0]]), np.array([1.0, 0.0]), np.eye(2))
+
+
+# Features: C++ FeatureEngine (through ares_fe_update) vs ares/features/reference.py
+
+
+def _synthetic_book_rows(n: int, levels: int, seed: int = 3):
+    """Top-`levels` views of a random-walk book on a 0.01 tick around 100000 USDT:
+    updates near the touch and deep, removals, the touch moving, levels entering and
+    leaving the view. Yields (t_sec, bids, asks) with each side best first."""
+    rng = np.random.default_rng(seed)
+    mid = 10_000_000
+    bids = {mid - 1 - d: 1.0 for d in range(40)}
+    asks = {mid + 1 + d: 1.0 for d in range(40)}
+    t = 0.0
+    for _ in range(n):
+        for _ in range(int(rng.integers(1, 6))):
+            if rng.random() < 0.03:
+                if rng.random() < 0.5:
+                    asks.pop(mid + 1, None)
+                    bids[mid] = float(rng.uniform(0.01, 3.0))
+                    mid += 1
+                else:
+                    bids.pop(mid - 1, None)
+                    asks[mid] = float(rng.uniform(0.01, 3.0))
+                    mid -= 1
+                continue
+            side = bids if rng.random() < 0.5 else asks
+            d = int(min(rng.geometric(1 / 6), 60)) - 1
+            tick = mid - 1 - d if side is bids else mid + 1 + d
+            if rng.random() < 0.3:
+                side.pop(tick, None)
+            else:
+                side[tick] = float(rng.uniform(0.001, 5.0))
+        t += float(rng.exponential(0.1))
+        bp = sorted(bids, reverse=True)[:levels]
+        ap = sorted(asks)[:levels]
+        yield t, [(p * 0.01, bids[p]) for p in bp], [(p * 0.01, asks[p]) for p in ap]
+
+
+def _assert_features_agree(library, rows, levels=10):
+    from ares.features import reference as F
+
+    cfg = F.FeatureConfig(levels=levels)
+    py = F.FeatureEngine(cfg)
+    cc = library.feature_engine(
+        levels=cfg.levels,
+        ofi_level_decay=cfg.ofi_level_decay,
+        ofi_norm_halflife_s=cfg.ofi_norm_halflife_s,
+        vol_halflife_s=cfg.vol_halflife_s,
+        imbalance_levels=cfg.imbalance_levels,
+    )
+    n = nonzero = 0
+    worst = 0.0
+    try:
+        for t, bids, asks in rows:
+            b = np.array(bids, dtype=float).reshape(-1, 2)
+            a = np.array(asks, dtype=float).reshape(-1, 2)
+            got = cc.update(b, a, t)
+            want = py.update(bids, asks, t)
+            assert got["ready"] == want.ready, f"row {n}"
+            if want.ready:
+                for f in ("ofi", "ofi_norm", "microprice", "imbalance", "var_rate", "sigma"):
+                    x, y = float(got[f]), getattr(want, f)
+                    err = abs(x - y) / max(1.0, abs(y))
+                    worst = max(worst, err)
+                    assert err <= 1e-9, f"row {n} {f}: C++ {x!r} vs Python {y!r}"
+                nonzero += want.ofi != 0.0
+            n += 1
+    finally:
+        cc.close()
+    return n, nonzero, worst
+
+
+def test_features_match_the_python_reference_on_a_book_stream(library):
+    n, nonzero, worst = _assert_features_agree(library, _synthetic_book_rows(20_000, 10))
+    assert n == 20_000
+    assert nonzero > 10_000  # the stream exercises the OFI, not only quiet books
+    assert worst <= 1e-9
+
+
+def _recording_rows(path: str, seconds: float):
+    from ares.data.ndjson import iter_records
+    from ares.data.replay import replay_records
+
+    day = replay_records(iter_records(path))
+    t0 = day.book_t[0] if len(day.book_t) else 0
+    for i in range(len(day.book_t)):
+        if (day.book_t[i] - t0) / 1000.0 > seconds:
+            break
+        if day.crossed[i]:
+            continue
+        keep_b = ~np.isnan(day.bid_px[i])
+        keep_a = ~np.isnan(day.ask_px[i])
+        bids = list(zip(day.bid_px[i][keep_b].tolist(), day.bid_qty[i][keep_b].tolist(), strict=True))
+        asks = list(zip(day.ask_px[i][keep_a].tolist(), day.ask_qty[i][keep_a].tolist(), strict=True))
+        yield float(day.book_t[i]) / 1000.0, bids, asks
+
+
+@pytest.mark.slow
+def test_features_match_the_python_reference_on_a_recorded_hour(library):
+    """The M2 gate on real data: set ARES_EQUIV_RECORDING to a raw recording (.ndjson.gz)."""
+    import os
+
+    path = os.environ.get("ARES_EQUIV_RECORDING")
+    if not path:
+        pytest.skip("set ARES_EQUIV_RECORDING to a recorded day to run the real-data equivalence")
+    n, nonzero, worst = _assert_features_agree(library, _recording_rows(path, 3600.0))
+    print(f"recorded hour: {n} book states, {nonzero} with nonzero OFI, worst relative error {worst:.2e}")
+    assert n > 1000

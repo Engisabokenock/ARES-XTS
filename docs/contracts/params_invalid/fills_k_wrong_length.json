@@ -49,13 +49,23 @@
       2,
       5,
       10
+    ],
+    "pi0": [
+      0.6,
+      0.3,
+      0.1
+    ],
+    "jump_model": "poisson",
+    "labels": [
+      "calm",
+      "volatile",
+      "liquidation"
     ]
   },
   "fills": {
     "k": [
       1.5,
-      0.8,
-      0.3
+      0.8
     ],
     "A": [
       2.0,

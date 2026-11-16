@@ -11,6 +11,7 @@ import ctypes
 import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,8 @@ import numpy.typing as npt
 from ares.control.avellaneda import MarketInputs, QuoteConfig, Quotes, RegimeInputs
 from ares.core.paths import REPO_ROOT
 
-ABI_VERSION = 3
+ABI_VERSION = 5
+MAX_REGIMES = 4  # ARES_MAX_REGIMES
 
 OK = 0
 ERR_NULL = -1
@@ -43,7 +45,7 @@ ERR_INTERNAL = -7
 ) = range(7)
 REASON_NAMES = ["quote", "no_params", "book_invalid", "pulled", "killed", "health_red", "no_quote"]
 
-_D3 = ctypes.c_double * 3
+_DK = ctypes.c_double * MAX_REGIMES
 
 
 class AresDecision(ctypes.Structure):
@@ -87,14 +89,76 @@ class AresEvents(ctypes.Structure):
     ]
 
 
+class AresFill(ctypes.Structure):
+    _fields_ = [
+        ("ts_ns", ctypes.c_int64),
+        ("order_id", ctypes.c_int64),
+        ("px_usdt", ctypes.c_double),
+        ("qty_btc", ctypes.c_double),
+        ("fee_usdt", ctypes.c_double),
+        ("mid_usdt", ctypes.c_double),
+        ("limit_px_usdt", ctypes.c_double),
+        ("queue_ahead_btc", ctypes.c_double),
+        ("side", ctypes.c_int32),
+        ("liquidity", ctypes.c_int32),
+        ("cause", ctypes.c_int32),
+        ("regime", ctypes.c_int32),
+    ]
+
+
+class AresEquityPoint(ctypes.Structure):
+    _fields_ = [
+        ("ts_ns", ctypes.c_int64),
+        ("equity_usdt", ctypes.c_double),
+        ("cash_usdt", ctypes.c_double),
+        ("inventory_btc", ctypes.c_double),
+        ("mid_usdt", ctypes.c_double),
+    ]
+
+
+class AresSimBuffers(ctypes.Structure):
+    _fields_ = [
+        ("fills", ctypes.POINTER(AresFill)),
+        ("fills_cap", ctypes.c_int64),
+        ("equity", ctypes.POINTER(AresEquityPoint)),
+        ("equity_cap", ctypes.c_int64),
+    ]
+
+
 class AresSimResult(ctypes.Structure):
     _fields_ = [
         ("pnl_usdt", ctypes.c_double),
         ("fees_usdt", ctypes.c_double),
         ("max_drawdown", ctypes.c_double),
+        ("final_inventory_btc", ctypes.c_double),
+        ("final_cash_usdt", ctypes.c_double),
+        ("final_mid_usdt", ctypes.c_double),
+        ("volume_btc", ctypes.c_double),
+        ("max_abs_inventory_btc", ctypes.c_double),
         ("n_fills", ctypes.c_int64),
+        ("n_maker_fills", ctypes.c_int64),
+        ("n_taker_fills", ctypes.c_int64),
+        ("n_orders", ctypes.c_int64),
+        ("n_cancels", ctypes.c_int64),
+        ("n_post_only_rejects", ctypes.c_int64),
+        ("n_rate_limited", ctypes.c_int64),
+        ("n_decisions", ctypes.c_int64),
+        ("n_events", ctypes.c_int64),
+        ("n_fills_written", ctypes.c_int64),
+        ("n_equity_written", ctypes.c_int64),
+        ("killed", ctypes.c_int32),
         ("status", ctypes.c_int32),
     ]
+
+
+# Fill causes and liquidity (AresFill, ares/simulator.hpp).
+FILL_AT_PRICE, FILL_THROUGH, FILL_BOOK_CROSS, FILL_MARKET = range(4)
+MAKER, TAKER = 0, 1
+# Event kinds (AresEvents).
+EV_BOOK_LEVEL, EV_BOOK_CLEAR, EV_TRADE, EV_REGIME, EV_HEALTH = range(5)
+
+FILL_DTYPE = np.dtype(AresFill)
+EQUITY_DTYPE = np.dtype(AresEquityPoint)
 
 
 class AresQuoteIn(ctypes.Structure):
@@ -104,9 +168,9 @@ class AresQuoteIn(ctypes.Structure):
         ("sigma_live", ctypes.c_double),
         ("best_bid", ctypes.c_double),
         ("best_ask", ctypes.c_double),
-        ("pi", _D3),
-        ("sigma_bps", _D3),
-        ("k", _D3),
+        ("pi", _DK),
+        ("sigma_bps", _DK),
+        ("k", _DK),
         ("alpha", ctypes.c_double),
         ("gamma", ctypes.c_double),
         ("tau_s", ctypes.c_double),
@@ -121,6 +185,7 @@ class AresQuoteIn(ctypes.Structure):
         ("c_alpha", ctypes.c_double),
         ("spread_multiplier", ctypes.c_double),
         ("size_multiplier", ctypes.c_double),
+        ("n_states", ctypes.c_int32),
     ]
 
 
@@ -149,6 +214,9 @@ STRUCTS: dict[int, type[ctypes.Structure]] = {
     3: AresSimResult,
     4: AresQuoteIn,
     5: AresQuoteOut,
+    6: AresFill,
+    7: AresEquityPoint,
+    8: AresSimBuffers,
 }
 
 
@@ -188,6 +256,7 @@ def _declare(lib: ctypes.CDLL) -> None:
         "ares_engine_new": (c_void_p, [c_char_p]),
         "ares_engine_free": (None, [c_void_p]),
         "ares_load_params": (c_int, [c_void_p, c_char_p]),
+        "ares_on_depth": (c_int, [c_void_p, c_int64, c_int, dp, dp, c_int, dp, dp, c_int]),
         "ares_on_book": (None, [c_void_p, c_int, c_double, c_double]),
         "ares_on_clear": (None, [c_void_p, c_int]),
         "ares_on_trade": (None, [c_void_p, c_int64, c_double, c_double, c_int]),
@@ -197,7 +266,17 @@ def _declare(lib: ctypes.CDLL) -> None:
         "ares_portfolio": (None, [c_void_p, ctypes.POINTER(AresPortfolio)]),
         "ares_kill": (None, [c_void_p, c_int]),
         "ares_resume": (None, [c_void_p]),
-        "ares_sim_run": (c_int, [ctypes.POINTER(AresEvents), c_char_p, c_char_p, ctypes.POINTER(AresSimResult)]),
+        "ares_sim_run": (
+            c_int,
+            [
+                ctypes.POINTER(AresEvents),
+                c_char_p,
+                c_char_p,
+                c_char_p,
+                ctypes.POINTER(AresSimBuffers),
+                ctypes.POINTER(AresSimResult),
+            ],
+        ),
         "ares_reservation": (c_double, [c_double] * 5),
         "ares_total_spread": (c_double, [c_double] * 4),
         "ares_microprice": (c_double, [c_double] * 4),
@@ -265,15 +344,22 @@ class Library:
         return float(self.lib.ares_microprice(p_bid_usdt, q_bid_btc, p_ask_usdt, q_ask_btc))
 
     def compute_quotes(self, m: MarketInputs, reg: RegimeInputs, cfg: QuoteConfig) -> Quotes:
+        n = len(reg.pi)
+        if not 1 <= n <= MAX_REGIMES or len(reg.sigma_bps) != n or len(reg.k) != n:
+            n = 0  # the engine reports bad input, like the Python reference
+
+        def pad(v: list[float]) -> Any:
+            return _DK(*(list(v)[:MAX_REGIMES] + [0.0] * (MAX_REGIMES - min(len(v), MAX_REGIMES))))
+
         qin = AresQuoteIn(
             m.s,
             m.q,
             m.sigma_live,
             m.best_bid,
             m.best_ask,
-            _D3(*reg.pi),
-            _D3(*reg.sigma_bps),
-            _D3(*reg.k),
+            pad(reg.pi),
+            pad(reg.sigma_bps),
+            pad(reg.k),
             reg.alpha,
             cfg.gamma,
             cfg.tau_s,
@@ -288,6 +374,7 @@ class Library:
             cfg.c_alpha,
             cfg.spread_multiplier,
             cfg.size_multiplier,
+            n,
         )
         o = AresQuoteOut()
         st = int(self.lib.ares_compute_quotes(ctypes.byref(qin), ctypes.byref(o)))
@@ -427,16 +514,37 @@ class TradingEngine:
         if st != OK:
             raise EngineError(st, self._L.last_error())
 
+    def on_depth(self, ts_ns: int, bids: npt.ArrayLike, asks: npt.ArrayLike, replace: bool = False) -> None:
+        """One exchange depth event in a single call (the live path).
+
+        bids/asks: (n, 2) arrays of (price USDT, qty BTC), qty 0 removes a level. replace=True
+        means a full snapshot (resync): both sides are rebuilt and no OFI is computed across it.
+        """
+        b = np.asarray(bids, dtype=float).reshape(-1, 2)
+        a = np.asarray(asks, dtype=float).reshape(-1, 2)
+        bp, bq = np.ascontiguousarray(b[:, 0]), np.ascontiguousarray(b[:, 1])
+        ap, aq = np.ascontiguousarray(a[:, 0]), np.ascontiguousarray(a[:, 1])
+        st = int(
+            self._lib.ares_on_depth(
+                self._h, ts_ns, int(replace), _ptr(bp), _ptr(bq), len(bp), _ptr(ap), _ptr(aq), len(ap)
+            )
+        )
+        if st != OK:
+            raise EngineError(st, self._L.last_error())
+
     def on_book(self, side: int, px_usdt: float, qty_btc: float) -> None:
+        """Single level; the features catch up at the next decide(). Prefer on_depth."""
         self._lib.ares_on_book(self._h, side, px_usdt, qty_btc)
 
     def on_clear(self, side: int) -> None:
+        """Start a resync of one side: the next book is not diffed against this one."""
         self._lib.ares_on_clear(self._h, side)
 
     def on_trade(self, ts_ns: int, px_usdt: float, qty_btc: float, aggressor: int) -> None:
         self._lib.ares_on_trade(self._h, ts_ns, px_usdt, qty_btc, aggressor)
 
     def set_regime(self, pi: npt.ArrayLike, entropy: float, health: int) -> None:
+        """Regime vector of the loaded file's K states (ignored by the engine if K differs)."""
         arr = np.ascontiguousarray(pi, dtype=float)
         self._lib.ares_set_regime(
             self._h, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), len(arr), entropy, health
@@ -472,14 +580,78 @@ class TradingEngine:
         self.close()
 
 
-def sim_run(library: Library, config: dict[str, Any], params: dict[str, Any]) -> AresSimResult:
-    ev = AresEvents()
-    out = AresSimResult()
-    st = int(
-        library.lib.ares_sim_run(
-            ctypes.byref(ev), json.dumps(config).encode(), json.dumps(params).encode(), ctypes.byref(out)
-        )
+@dataclass
+class EventArrays:
+    """Columnar events for ares_sim_run (see AresEvents in capi.h for the kinds)."""
+
+    ts_ns: npt.NDArray[np.int64]
+    kind: npt.NDArray[np.int32]
+    side: npt.NDArray[np.int32]
+    px: npt.NDArray[np.float64]
+    qty: npt.NDArray[np.float64]
+
+    def __post_init__(self) -> None:
+        self.ts_ns = np.ascontiguousarray(self.ts_ns, dtype=np.int64)
+        self.kind = np.ascontiguousarray(self.kind, dtype=np.int32)
+        self.side = np.ascontiguousarray(self.side, dtype=np.int32)
+        self.px = np.ascontiguousarray(self.px, dtype=np.float64)
+        self.qty = np.ascontiguousarray(self.qty, dtype=np.float64)
+        n = len(self.ts_ns)
+        if not (len(self.kind) == len(self.side) == len(self.px) == len(self.qty) == n):
+            raise ValueError("event columns must have the same length")
+
+    def __len__(self) -> int:
+        return len(self.ts_ns)
+
+
+@dataclass
+class SimRun:
+    """One ares_sim_run: the summary (every AresSimResult field), the fills and the equity curve."""
+
+    result: dict[str, float | int]
+    fills: npt.NDArray[np.void]  # FILL_DTYPE records
+    equity: npt.NDArray[np.void]  # EQUITY_DTYPE records
+
+
+def sim_run(
+    library: Library,
+    events: EventArrays,
+    config: dict[str, Any],
+    params: dict[str, Any],
+    sim: dict[str, Any],
+    fills_cap: int | None = None,
+    equity_cap: int | None = None,
+) -> SimRun:
+    """Whole backtest in one C++ call. Buffers grow and the run repeats if they were too small."""
+    n = len(events)
+    if equity_cap is None:
+        span_s = float(events.ts_ns[-1] - events.ts_ns[0]) * 1e-9 if n else 0.0
+        equity_cap = int(span_s * 1000.0 / float(sim["equity_sample_ms"])) + 2
+    fcap = max(1024, n // 8) if fills_cap is None else max(1, fills_cap)
+    ev = AresEvents(
+        n,
+        events.ts_ns.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        events.kind.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        events.side.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        events.px.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        events.qty.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
     )
-    if st != OK:
-        raise EngineError(st, library.last_error())
-    return out
+    texts = [json.dumps(config).encode(), json.dumps(params).encode(), json.dumps(sim).encode()]
+    while True:
+        fills = np.zeros(fcap, dtype=FILL_DTYPE)
+        equity = np.zeros(max(1, equity_cap), dtype=EQUITY_DTYPE)
+        buf = AresSimBuffers(
+            fills.ctypes.data_as(ctypes.POINTER(AresFill)),
+            fcap,
+            equity.ctypes.data_as(ctypes.POINTER(AresEquityPoint)),
+            len(equity),
+        )
+        out = AresSimResult()
+        st = int(library.lib.ares_sim_run(ctypes.byref(ev), *texts, ctypes.byref(buf), ctypes.byref(out)))
+        if st != OK:
+            raise EngineError(st, library.last_error())
+        if out.n_fills > out.n_fills_written and fills_cap is None:
+            fcap = int(out.n_fills)
+            continue
+        result: dict[str, float | int] = {f[0]: getattr(out, f[0]) for f in AresSimResult._fields_}
+        return SimRun(result, fills[: out.n_fills_written].copy(), equity[: out.n_equity_written].copy())

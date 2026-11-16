@@ -22,6 +22,13 @@ intensity, drift and jump mean jointly, transitions) or by a numerical search
 that is accepted only if it raises Q (the two variances). Each iteration is
 therefore a generalised EM step and the log-likelihood never decreases; the
 fit records and checks this.
+
+The M-step needs the data only through sufficient statistics per state i and
+jump count n (sum of weights, of weight * x and of weight * x^2), the expected
+transition counts and the first posterior. `fit_sequences` accumulates them
+sequence by sequence, so a fit on weeks of 100 ms returns (separate recorded
+segments, never joined across a gap) holds one segment in memory at a time.
+`fit` is the one-sequence case.
 """
 
 from __future__ import annotations
@@ -332,30 +339,71 @@ def forward_backward(x: np.ndarray, p: JumpHMMParams, logB: np.ndarray | None = 
 
 
 class OnlineRegimeFilter:
-    """One causal filter step per 100 ms interval, in log space with log-sum-exp."""
+    """One causal filter step per 100 ms interval: pi_t(j) ∝ L_j(x_t) sum_i pi_{t-1}(i) A_ij.
+
+    The step works in probability space with everything that does not depend on
+    x precomputed (log weights of each jump count, component means, 1/(2 var)
+    and log normalisers), so a step is one K x (n_max + 1) exponential, a K x K
+    product and a normalisation (README target: under 50 us; see
+    tests/test_regime.py::test_filter_step_is_fast). The emission row is scaled
+    by its maximum before exponentiating and the posterior renormalised each
+    step, so nothing underflows. If every state assigns the observation zero
+    probability after scaling (only possible with exact zeros in A), the step
+    falls back to log space.
+    """
 
     def __init__(self, params: JumpHMMParams, pi: np.ndarray | None = None):
         self.params = params
+        logw = jump_log_weights(params)
+        mean, var = component_moments(params, logw.shape[1] - 1)
+        self._mean = mean
+        self._coef = logw - 0.5 * (LOG_2PI + np.log(var))
+        self._inv2v = 0.5 / var
+        self._A = np.ascontiguousarray(params.A, dtype=float)
         self._logA = np.log(np.maximum(params.A, 1e-300))
-        self._log_pi = np.log(np.maximum(params.pi0 if pi is None else np.asarray(pi, float), 1e-300))
+        start = params.pi0 if pi is None else np.asarray(pi, float)
+        self._pi = np.asarray(start, dtype=float) / float(np.sum(start))
         self._started = pi is not None
 
     @property
     def pi(self) -> np.ndarray:
-        return np.exp(self._log_pi)
+        return self._pi.copy()
 
-    def _log_pred(self) -> np.ndarray:
-        return self._log_pi if not self._started else logsumexp(self._log_pi[:, None] + self._logA, axis=0)
+    def _pred(self) -> np.ndarray:
+        return self._pi @ self._A if self._started else self._pi
+
+    def _log_emission_row(self, x: float) -> tuple[np.ndarray, float]:
+        """L_j(x) / exp(m) per state and the scale m (so log L_j = log row_j + m)."""
+        d = x - self._mean
+        z = self._coef - d * d * self._inv2v
+        m = float(z.max())
+        return np.exp(z - m).sum(axis=1), m
 
     def step(self, x: float) -> np.ndarray:
-        log_post = self._log_pred() + log_emission(np.array([x]), self.params)[0]
+        row, m = self._log_emission_row(float(x))
+        post = self._pred() * row
+        c = float(post.sum())
+        if not (c > 0.0 and np.isfinite(c)):
+            log_pred = (
+                logsumexp(np.log(np.maximum(self._pi, 1e-300))[:, None] + self._logA, axis=0)
+                if self._started
+                else np.log(np.maximum(self._pi, 1e-300))
+            )
+            lp = log_pred + log_emission(np.array([x]), self.params)[0]
+            post = np.exp(lp - logsumexp(lp))
+            c = 1.0
+        self._pi = post / c
         self._started = True
-        self._log_pi = log_post - logsumexp(log_post)
-        return self.pi
+        return self._pi.copy()
 
     def predictive_logpdf(self, x: float) -> float:
         """log p(x_t | x_{1:t-1}); its negative is the prequential log-loss of README section 15."""
-        return float(logsumexp(self._log_pred() + log_emission(np.array([x]), self.params)[0]))
+        row, m = self._log_emission_row(float(x))
+        c = float((self._pred() * row).sum())
+        if c > 0.0 and np.isfinite(c):
+            return float(np.log(c) + m)
+        log_pred = np.log(np.maximum(self._pred(), 1e-300))
+        return float(logsumexp(log_pred + log_emission(np.array([x]), self.params)[0]))
 
 
 # ---------------------------------------------------------------- simulation
@@ -446,9 +494,11 @@ def random_init(x: np.ndarray, n_states: int, dt: float, jump_model: str, rng: n
 class FitResult:
     params: JumpHMMParams
     loglik_history: list[float] = field(default_factory=list)
+    # loglik + transition log-prior: what each EM step raises (equal to loglik when the prior is 0)
+    objective_history: list[float] = field(default_factory=list)
     n_iter: int = 0
     converged: bool = False
-    monotone: bool = True  # no iteration decreased the log-likelihood (beyond rounding)
+    monotone: bool = True  # no iteration decreased the objective (beyond rounding)
     max_decrease: float = 0.0
     sigma_floor: float = 0.0
     occupancy: np.ndarray = field(default_factory=lambda: np.zeros(0))  # expected intervals per state
@@ -467,15 +517,62 @@ def _e_step(x: np.ndarray, p: JumpHMMParams):
     return gamma, xi, ll, R
 
 
-def _m_step(x, p: JumpHMMParams, gamma, xi, R, sigma_floor: float) -> JumpHMMParams:
+@dataclass
+class SuffStats:
+    """What the M-step needs from the data, summed over sequences.
+
+    S0, S1, S2 have shape (K, n_max + 1): for state i and jump count n, the sums
+    over t of w = gamma_t(i) P(n | x_t, i), of w x_t and of w x_t^2.
+    """
+
+    S0: np.ndarray
+    S1: np.ndarray
+    S2: np.ndarray
+    xi: np.ndarray  # expected transition counts (K, K)
+    gamma0: np.ndarray  # sum over sequences of the first posterior (K,)
+    occupancy: np.ndarray  # expected intervals per state (K,)
+    loglik: float = 0.0
+    n_obs: int = 0
+    n_seq: int = 0
+
+    @classmethod
+    def zeros(cls, k: int, n_comp: int) -> SuffStats:
+        z = np.zeros((k, n_comp))
+        return cls(z.copy(), z.copy(), z.copy(), np.zeros((k, k)), np.zeros(k), np.zeros(k))
+
+    def add(self, x: np.ndarray, p: JumpHMMParams) -> None:
+        gamma, xi, ll, R = _e_step(x, p)
+        W = gamma[:, :, None] * R  # (T, K, n_max + 1)
+        self.S0 += W.sum(axis=0)
+        self.S1 += np.einsum("tkn,t->kn", W, x)
+        self.S2 += np.einsum("tkn,t->kn", W, x * x)
+        self.xi += xi
+        self.gamma0 += gamma[0]
+        self.occupancy += gamma.sum(axis=0)
+        self.loglik += ll
+        self.n_obs += len(x)
+        self.n_seq += 1
+
+    @property
+    def expected_jumps(self) -> np.ndarray:
+        return self.S0 @ np.arange(self.S0.shape[1], dtype=float)
+
+
+def _accumulate(xs: list[np.ndarray], p: JumpHMMParams) -> SuffStats:
+    st = SuffStats.zeros(p.n_states, max_jumps(p) + 1)
+    for x in xs:
+        st.add(x, p)
+    return st
+
+
+def _m_step_stats(p: JumpHMMParams, st: SuffStats, sigma_floor: float, transition_prior: float = 0.0) -> JumpHMMParams:
     new = p.copy()
     dt = p.dt
-    n_max = R.shape[2] - 1
+    n_max = st.S0.shape[1] - 1
     n = np.arange(n_max + 1, dtype=float)
     sj_floor = max(1e-3, sigma_floor * np.sqrt(dt))
     for i in range(p.n_states):
-        W = gamma[:, i, None] * R[:, i, :]  # (T, n_max + 1): weight of (t, n jumps) in state i
-        Wn = W.sum(axis=0)
+        Wn, S1, S2 = st.S0[i], st.S1[i], st.S2[i]
         Wt = Wn.sum()
         if Wt < 1e-9:
             continue  # state unused: keep its parameters
@@ -489,10 +586,9 @@ def _m_step(x, p: JumpHMMParams, gamma, xi, R, sigma_floor: float) -> JumpHMMPar
         # Drift and jump mean given the variances: weighted least squares of x on (1, n).
         s, j = new.sigma[i] ** 2, new.sigma_j[i] ** 2
         v = s * dt + n * j
-        Wv = W / v
         jumps_seen = Wn[1:].sum() > 1e-6
-        wsum, wn, wn2 = Wv.sum(), (Wv @ n).sum(), (Wv @ (n * n)).sum()
-        bx, bnx = Wv.sum(axis=1) @ x, (Wv @ n) @ x
+        wsum, wn, wn2 = (Wn / v).sum(), (Wn * n / v).sum(), (Wn * n * n / v).sum()
+        bx, bnx = (S1 / v).sum(), (S1 * n / v).sum()
         det = wsum * wn2 - wn * wn
         if jumps_seen and det > 1e-12 * max(wsum * wn2, 1e-300):
             mdt = (bx * wn2 - bnx * wn) / det
@@ -502,9 +598,9 @@ def _m_step(x, p: JumpHMMParams, gamma, xi, R, sigma_floor: float) -> JumpHMMPar
         new.mu[i] = mdt / dt
 
         # Variances given the means. Q depends on the data only through
-        # D_n = sum_t W_tn (x_t - mean_n)^2, so the search is cheap.
+        # D_n = sum_t W_tn (x_t - mean_n)^2 = S2 - 2 mean S1 + mean^2 S0.
         mean = mdt + n * new.mu_j[i]
-        D = (W * (x[:, None] - mean[None, :]) ** 2).sum(axis=0)
+        D = np.maximum(S2 - 2.0 * mean * S1 + mean * mean * Wn, 0.0)
 
         def neg_q(theta: np.ndarray, Wn: np.ndarray = Wn, D: np.ndarray = D) -> tuple[float, np.ndarray]:
             ss, jj = np.exp(theta[0]), np.exp(theta[1])
@@ -521,10 +617,111 @@ def _m_step(x, p: JumpHMMParams, gamma, xi, R, sigma_floor: float) -> JumpHMMPar
             new.sigma[i] = np.sqrt(np.exp(res.x[0]))
             new.sigma_j[i] = np.sqrt(np.exp(res.x[1]))
 
-    rows = xi.sum(axis=1, keepdims=True)
-    new.A = np.where(rows > 1e-12, xi / np.maximum(rows, 1e-300), p.A)  # unvisited rows keep their old values
-    new.pi0 = gamma[0] / gamma[0].sum()
+    # MAP under a Dirichlet(1 + c) prior on each row: c pseudo-transitions to every state, so
+    # no transition is estimated as impossible just because the training data never showed it
+    # (A_ij >= c / (n_i + K c)); with c = 0 this is the maximum-likelihood update.
+    counts = st.xi + transition_prior
+    rows = counts.sum(axis=1, keepdims=True)
+    new.A = np.where(rows > 1e-12, counts / np.maximum(rows, 1e-300), p.A)  # unvisited rows keep their old values
+    new.pi0 = st.gamma0 / st.gamma0.sum()
     return new
+
+
+def _m_step(x, p: JumpHMMParams, gamma, xi, R, sigma_floor: float, transition_prior: float = 0.0) -> JumpHMMParams:
+    """One-sequence M-step from E-step outputs (kept for callers of the original interface)."""
+    W = gamma[:, :, None] * R
+    st = SuffStats(
+        W.sum(axis=0),
+        np.einsum("tkn,t->kn", W, x),
+        np.einsum("tkn,t->kn", W, x * x),
+        xi,
+        gamma[0].copy(),
+        gamma.sum(axis=0),
+    )
+    return _m_step_stats(p, st, sigma_floor, transition_prior)
+
+
+def _check_sequences(xs) -> list[np.ndarray]:
+    if isinstance(xs, np.ndarray) and xs.ndim == 1:
+        raise TypeError("fit_sequences takes a list of 1-D arrays; use fit() for one array")
+    out = [_check_x(x) for x in xs]
+    out = [x for x in out if len(x) > 0]
+    if not out:
+        raise ValueError("no observations")
+    return out
+
+
+def fit_sequences(
+    xs: list[np.ndarray],
+    init: JumpHMMParams | None = None,
+    n_states: int = 3,
+    dt: float = 0.1,
+    jump_model: str = "poisson",
+    max_iter: int = 300,
+    tol: float = 1e-7,
+    sigma_floor: float | None = None,
+    transition_prior: float = 1.0,
+    verbose: bool = False,
+    warn: bool = True,
+) -> FitResult:
+    """Baum-Welch (ECM) over independent sequences that share one model.
+
+    Each sequence starts from pi0 (estimated as the average first posterior).
+    Stops when the per-observation gain in the objective falls below tol.
+
+    transition_prior c adds c pseudo-transitions from each state to every state (a Dirichlet
+    prior), so the objective is loglik + c sum log A_ij. One pseudo-count is negligible against
+    a day of 100 ms intervals, but it keeps a regime the training day never entered from some
+    state reachable by the live filter.
+    """
+    if transition_prior < 0:
+        raise ValueError("transition_prior must be >= 0")
+    xs = _check_sequences(xs)
+    n_total = sum(len(x) for x in xs)
+    allx = np.concatenate(xs) if len(xs) > 1 else xs[0]
+    p = default_init(allx, n_states, dt, jump_model) if init is None else init.copy()
+    if n_total < 20 * p.n_states:
+        raise ValueError(f"need at least {20 * p.n_states} observations for {p.n_states} states")
+    floor = default_sigma_floor(allx, p.dt) if sigma_floor is None else sigma_floor
+    del allx
+    p = p.copy(sigma=np.maximum(p.sigma, floor))
+    result = FitResult(params=p, sigma_floor=floor)
+    prev = -np.inf
+    st = None
+    for it in range(max_iter + 1):
+        st = _accumulate(xs, p)
+        ll = st.loglik
+        obj = ll + (transition_prior * float(np.sum(np.log(np.maximum(p.A, 1e-300)))) if transition_prior else 0.0)
+        result.loglik_history.append(ll)
+        result.objective_history.append(obj)
+        if verbose:
+            print(f"iter {it:3d}  loglik {ll:.6f}  objective {obj:.6f}")
+        if np.isfinite(prev):
+            drop = prev - obj
+            if drop > 1e-8 * abs(prev):
+                result.monotone = False
+            result.max_decrease = max(result.max_decrease, drop)
+            if (obj - prev) / n_total < tol:
+                result.converged = True
+                break
+        if it == max_iter:
+            break
+        prev = obj
+        p = _m_step_stats(p, st, floor, transition_prior)
+        result.n_iter = it + 1
+
+    assert st is not None
+    order = np.argsort(p.sigma)
+    result.params = p.permuted(order)
+    result.occupancy, result.expected_jumps = st.occupancy[order], st.expected_jumps[order]
+    if not result.converged and warn:
+        gain = (result.objective_history[-1] - result.objective_history[-2]) / n_total
+        warnings.warn(
+            f"Baum-Welch did not converge in {max_iter} iterations (last gain {gain:.2e} per obs)",
+            ConvergenceWarning,
+            stacklevel=2,
+        )
+    return result
 
 
 def fit(
@@ -536,50 +733,28 @@ def fit(
     max_iter: int = 300,
     tol: float = 1e-7,
     sigma_floor: float | None = None,
+    transition_prior: float = 1.0,
     verbose: bool = False,
     warn: bool = True,
 ) -> FitResult:
-    """Baum-Welch (ECM). Stops when the per-observation log-likelihood gain falls below tol."""
+    """Baum-Welch (ECM) on one sequence; see fit_sequences."""
     x = _check_x(x)
-    p = default_init(x, n_states, dt, jump_model) if init is None else init.copy()
-    if len(x) < 20 * p.n_states:
-        raise ValueError(f"need at least {20 * p.n_states} observations for {p.n_states} states")
-    floor = default_sigma_floor(x, p.dt) if sigma_floor is None else sigma_floor
-    p = p.copy(sigma=np.maximum(p.sigma, floor))
-    result = FitResult(params=p, sigma_floor=floor)
-    prev = -np.inf
-    for it in range(max_iter + 1):
-        gamma, xi, ll, R = _e_step(x, p)
-        result.loglik_history.append(ll)
-        if verbose:
-            print(f"iter {it:3d}  loglik {ll:.6f}")
-        if np.isfinite(prev):
-            drop = prev - ll
-            if drop > 1e-8 * abs(prev):
-                result.monotone = False
-            result.max_decrease = max(result.max_decrease, drop)
-            if (ll - prev) / len(x) < tol:
-                result.converged = True
-                break
-        if it == max_iter:
-            break
-        prev = ll
-        p = _m_step(x, p, gamma, xi, R, floor)
-        result.n_iter = it + 1
-
-    order = np.argsort(p.sigma)
-    result.params = p.permuted(order)
-    occupancy = gamma.sum(axis=0)
-    jumps = np.einsum("tk,tkn,n->k", gamma, R, np.arange(R.shape[2], dtype=float))
-    result.occupancy, result.expected_jumps = occupancy[order], jumps[order]
-    if not result.converged and warn:
+    if len(x) < 20 * (init.n_states if init is not None else n_states):
+        raise ValueError(f"need at least {20 * (init.n_states if init is not None else n_states)} observations")
+    with warnings.catch_warnings():
+        if not warn:
+            warnings.simplefilter("ignore", ConvergenceWarning)
+        res = fit_sequences(
+            [x], init, n_states, dt, jump_model, max_iter, tol, sigma_floor, transition_prior, verbose, warn=False
+        )
+    if not res.converged and warn:
+        gain = (res.objective_history[-1] - res.objective_history[-2]) / len(x)
         warnings.warn(
-            f"Baum-Welch did not converge in {max_iter} iterations "
-            f"(last gain {(result.loglik_history[-1] - result.loglik_history[-2]) / len(x):.2e} per obs)",
+            f"Baum-Welch did not converge in {max_iter} iterations (last gain {gain:.2e} per obs)",
             ConvergenceWarning,
             stacklevel=2,
         )
-    return result
+    return res
 
 
 # ---------------------------------------------------------------- identifiability and selection
@@ -606,12 +781,29 @@ def fit_multistart(
 ) -> MultiStartResult:
     """Fit from the default start plus random starts. Agreement of the starts that reach the
     best likelihood is evidence the states are identifiable rather than arbitrary labels."""
+    return fit_multistart_sequences([_check_x(x)], n_starts, n_states, dt, jump_model, rng, ll_tol, **fit_kw)
+
+
+def fit_multistart_sequences(
+    xs: list[np.ndarray],
+    n_starts: int = 20,
+    n_states: int = 3,
+    dt: float = 0.1,
+    jump_model: str = "poisson",
+    rng: np.random.Generator | None = None,
+    ll_tol: float | None = None,
+    **fit_kw,
+) -> MultiStartResult:
+    """fit_multistart over several sequences: the default start plus n_starts - 1 random ones."""
     rng = np.random.default_rng(0) if rng is None else rng
-    x = _check_x(x)
-    inits = [default_init(x, n_states, dt, jump_model)] + [
-        random_init(x, n_states, dt, jump_model, rng) for _ in range(n_starts - 1)
+    xs = _check_sequences(xs)
+    allx = np.concatenate(xs)
+    inits = [default_init(allx, n_states, dt, jump_model)] + [
+        random_init(allx, n_states, dt, jump_model, rng) for _ in range(n_starts - 1)
     ]
-    results = [fit(x, init=p0, warn=False, **fit_kw) for p0 in inits]
+    fit_kw.setdefault("sigma_floor", default_sigma_floor(allx, dt))
+    del allx
+    results = [fit_sequences(xs, init=p0, warn=False, **fit_kw) for p0 in inits]
     best = max(results, key=lambda r: r.loglik)
     tol = max(1.0, 1e-5 * abs(best.loglik)) if ll_tol is None else ll_tol
     near = [r for r in results if best.loglik - r.loglik <= tol]
@@ -656,6 +848,44 @@ def select_n_states(
     best = max(row["oos_loglik_per_obs"] for row in rows)
     selected = min(row["n_states"] for row in rows if row["oos_loglik_per_obs"] >= best - tol)
     return {"table": rows, "selected": selected}
+
+
+def sequences_loglik(xs: list[np.ndarray], p: JumpHMMParams, start: np.ndarray | None = None) -> float:
+    """Total log-likelihood of independent sequences, each filtered from `start` (default: stationary)."""
+    q = p.copy(pi0=p.stationary() if start is None else start)
+    return float(sum(loglik(x, q) for x in xs if len(x)))
+
+
+def select_n_states_sequences(
+    train: list[np.ndarray], test: list[np.ndarray], candidates=(2, 3, 4), tol: float = 1e-3, **fit_kw
+) -> dict:
+    """Choose K by out-of-sample log-likelihood on held-out sequences (later recordings).
+
+    Each held-out sequence is filtered from the fitted model's stationary
+    distribution. Picks the smallest K within `tol` nats per observation of the
+    best: extra states must earn their keep.
+    """
+    train, test = _check_sequences(train), _check_sequences(test)
+    n_train, n_test = sum(map(len, train)), sum(map(len, test))
+    rows = []
+    for k in candidates:
+        r = fit_sequences(train, n_states=k, warn=False, **fit_kw)
+        n_params = 5 * k + k * (k - 1)
+        rows.append(
+            {
+                "n_states": k,
+                "train_loglik": r.loglik,
+                "train_loglik_per_obs": r.loglik / n_train,
+                "oos_loglik_per_obs": sequences_loglik(test, r.params) / n_test,
+                "bic": -2 * r.loglik + n_params * np.log(n_train),
+                "converged": r.converged,
+                "n_iter": r.n_iter,
+                "fit": r,
+            }
+        )
+    best = max(row["oos_loglik_per_obs"] for row in rows)
+    selected = min(row["n_states"] for row in rows if row["oos_loglik_per_obs"] >= best - tol)
+    return {"table": rows, "selected": selected, "n_train": n_train, "n_test": n_test}
 
 
 def state_overlap(p: JumpHMMParams, n_grid: int = 100_001) -> np.ndarray:

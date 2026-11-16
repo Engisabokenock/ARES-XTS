@@ -1,0 +1,78 @@
+{
+  "schema": 2,
+  "version": "2026-12-04_v1",
+  "symbol": "BTCUSDT",
+  "fitted_on": {
+    "from": "2026-11-09",
+    "to": "2026-12-02"
+  },
+  "hmm": {
+    "dt_s": 0.1,
+    "A": [
+      [
+        0.99,
+        0.01
+      ],
+      [
+        0.01,
+        0.99
+      ]
+    ],
+    "mu": [
+      0.0,
+      0.0
+    ],
+    "sigma": [
+      1.0,
+      3.0
+    ],
+    "lam": [
+      0.01,
+      0.1
+    ],
+    "muJ": [
+      0.0,
+      -15.0
+    ],
+    "sigJ": [
+      2.0,
+      5.0
+    ],
+    "pi0": [
+      0.5,
+      0.5
+    ],
+    "jump_model": "poisson",
+    "labels": [
+      "state0",
+      "state1"
+    ]
+  },
+  "fills": {
+    "k": [
+      1.5,
+      0.75
+    ],
+    "A": [
+      2.0,
+      1.0
+    ]
+  },
+  "quoting": {
+    "gamma": 0.1,
+    "tau_s": 60,
+    "pull_liquidation": 0.6,
+    "entropy_widen": 0.5
+  },
+  "risk": {
+    "q_max": 0.01,
+    "max_notional": 1000,
+    "daily_loss": 50,
+    "max_drawdown": 0.03
+  },
+  "validation": {
+    "report": "data/reports/2026-12-04_v1.html",
+    "dsr": 0.97,
+    "pbo": 0.12
+  }
+}

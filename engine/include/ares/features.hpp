@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <utility>
 #include <vector>
 
 #include "ares/orderbook.hpp"
@@ -64,11 +65,12 @@ inline double microprice(double p_bid, double q_bid, double p_ask, double q_ask)
     return d > 0.0 ? (p_bid * q_ask + p_ask * q_bid) / d : 0.5 * (p_bid + p_ask);
 }
 
-// Depth imbalance over the given levels, in [-1, 1].
-inline double depth_imbalance(const std::vector<Level>& bids, const std::vector<Level>& asks) {
+// Depth imbalance over the best n levels of each view (all by default), in [-1, 1].
+inline double depth_imbalance(const std::vector<Level>& bids, const std::vector<Level>& asks,
+                              std::size_t n = static_cast<std::size_t>(-1)) {
     double vb = 0.0, va = 0.0;
-    for (const auto& l : bids) vb += l.qty;
-    for (const auto& l : asks) va += l.qty;
+    for (std::size_t i = 0; i < bids.size() && i < n; ++i) vb += bids[i].qty;
+    for (std::size_t i = 0; i < asks.size() && i < n; ++i) va += asks[i].qty;
     const double d = vb + va;
     return d > 0.0 ? (vb - va) / d : 0.0;
 }
@@ -116,21 +118,37 @@ public:
         f_ = Features{};
     }
 
+    // The next book state is not a continuation of the last one (a resync, a gap,
+    // an invalid book in between): forget the previous view so no OFI or return is
+    // computed across the break. The |OFI| and variance EWMAs keep their history;
+    // ready is false until two valid states have been seen again.
+    void break_continuity() {
+        has_prev_ = false;
+        f_.ready = false;
+    }
+
     const Features& last() const { return f_; }
     const std::vector<double>& level_weights() const { return w_; }
 
-    // O(levels) per book event: a merge of two sorted views per side.
+    // O(levels) per book event: a merge of two sorted views per side. No allocation
+    // once the buffers have grown to `levels`.
     const Features& update(const OrderBook& book, double t_sec) {
         if (!book.valid()) {
-            f_.ready = false;
+            break_continuity();
             return f_;
         }
-        const auto bids = book.bids(cfg_.levels);
-        const auto asks = book.asks(cfg_.levels);
+        auto& bids = cur_bids_;
+        auto& asks = cur_asks_;
+        book.bids(cfg_.levels, bids);
+        book.asks(cfg_.levels, asks);
         const Level bb = bids.front(), ba = asks.front();
         const double mp = microprice(bb.price, bb.qty, ba.price, ba.qty);
         f_.microprice = mp;
-        f_.imbalance = depth_imbalance(book.bids(cfg_.imbalance_levels), book.asks(cfg_.imbalance_levels));
+        if (cfg_.imbalance_levels <= cfg_.levels) {
+            f_.imbalance = depth_imbalance(bids, asks, cfg_.imbalance_levels);
+        } else {
+            f_.imbalance = depth_imbalance(book.bids(cfg_.imbalance_levels), book.asks(cfg_.imbalance_levels));
+        }
 
         if (has_prev_) {
             const double dt = std::max(t_sec - prev_t_, 1e-6);
@@ -150,8 +168,8 @@ public:
             f_.sigma = mp * std::sqrt(f_.var_rate);
             f_.ready = true;
         }
-        prev_bids_ = bids;
-        prev_asks_ = asks;
+        std::swap(prev_bids_, cur_bids_);
+        std::swap(prev_asks_, cur_asks_);
         prev_t_ = t_sec;
         prev_mp_ = mp;
         has_prev_ = true;
@@ -161,7 +179,7 @@ public:
 private:
     FeatureConfig cfg_;
     std::vector<double> w_;
-    std::vector<Level> prev_bids_, prev_asks_;
+    std::vector<Level> prev_bids_, prev_asks_, cur_bids_, cur_asks_;
     double prev_t_ = 0.0, prev_mp_ = 0.0, abs_ofi_ewma_ = 0.0;
     bool has_prev_ = false, has_norm_ = false, has_var_ = false;
     Features f_;

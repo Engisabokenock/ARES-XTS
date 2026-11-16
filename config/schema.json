@@ -12,12 +12,13 @@
     "mode": { "enum": ["offline", "testnet", "live"] },
     "exchange": {
       "type": "object",
-      "required": ["tick_usdt", "lot_btc", "maker_fee_rate", "taker_fee_rate"],
+      "required": ["tick_usdt", "lot_btc", "maker_fee_rate", "taker_fee_rate", "min_notional_usdt"],
       "properties": {
         "tick_usdt": { "type": "number", "exclusiveMinimum": 0 },
         "lot_btc": { "type": "number", "exclusiveMinimum": 0 },
         "maker_fee_rate": { "type": "number", "minimum": -0.01, "maximum": 0.01 },
-        "taker_fee_rate": { "type": "number", "minimum": 0, "maximum": 0.01 }
+        "taker_fee_rate": { "type": "number", "minimum": 0, "maximum": 0.01 },
+        "min_notional_usdt": { "type": "number", "minimum": 0, "description": "exchange NOTIONAL filter: smallest price x qty accepted" }
       }
     },
     "account": {
@@ -27,10 +28,11 @@
     },
     "quoting": {
       "type": "object",
-      "required": ["quote_size_btc", "entropy_shrink"],
+      "required": ["quote_size_btc", "entropy_shrink", "replace_tolerance_ticks"],
       "properties": {
         "quote_size_btc": { "type": "number", "exclusiveMinimum": 0 },
-        "entropy_shrink": { "type": "number", "minimum": 0, "maximum": 1 }
+        "entropy_shrink": { "type": "number", "minimum": 0, "maximum": 1 },
+        "replace_tolerance_ticks": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "a resting quote is replaced only when its target moved at least this many ticks" }
       }
     },
     "features": {

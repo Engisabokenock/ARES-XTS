@@ -4,7 +4,9 @@
 //   r            = s - q * gamma * sigma^2 * tau
 //   delta_a + b  = gamma * sigma^2 * tau + (2 / gamma) * ln(1 + gamma / k)
 //
-// sigma^2 and k are blended across regimes with the HMM probabilities pi.
+// sigma^2 and k are blended across the K regimes (2 to 4, from the parameter
+// file) with the HMM probabilities pi. States are sorted by volatility: state
+// K-1 is the liquidation regime the pull threshold applies to.
 // strategy/ares/control/avellaneda.py is the Python reference of this file;
 // the two must agree to 1e-9 (strategy/tests/test_equivalence.py).
 //
@@ -16,14 +18,14 @@
 
 namespace ares {
 
-constexpr int kRegimes = 3;
-constexpr int kLiquidation = 2;
+constexpr int kMaxRegimes = 4;
 
 struct RegimeInputs {
-    double pi[kRegimes] = {1.0, 0.0, 0.0};
-    double sigma_bps[kRegimes] = {0.0, 0.0, 0.0};  // diffusive vol per regime, bps per sqrt(s)
-    double k[kRegimes] = {0.0, 0.0, 0.0};          // liquidity density per regime, 1/USDT
-    double alpha = 0.0;                            // direction skew in [-1, 1]
+    int n = 3;  // K, number of regimes in use (1 to kMaxRegimes)
+    double pi[kMaxRegimes] = {1.0, 0.0, 0.0, 0.0};
+    double sigma_bps[kMaxRegimes] = {0.0, 0.0, 0.0, 0.0};  // diffusive vol per regime, bps per sqrt(s)
+    double k[kMaxRegimes] = {0.0, 0.0, 0.0, 0.0};          // liquidity density per regime, 1/USDT
+    double alpha = 0.0;                                    // direction skew in [-1, 1]
 };
 
 struct QuoteConfig {
@@ -85,13 +87,14 @@ inline double as_total_spread(double gamma_per_usdt, double sigma_usdt_per_sqrt_
            (2.0 / gamma_per_usdt) * std::log1p(gamma_per_usdt / k_per_usdt);
 }
 
-// H(pi) / ln(3): 0 when one regime is certain, 1 when all are equally likely.
-inline double normalized_entropy(const double pi[kRegimes]) {
+// H(pi) / ln(K): 0 when one regime is certain, 1 when all K are equally likely.
+inline double normalized_entropy(const double* pi, int n) {
+    if (n < 2) return 0.0;
     double h = 0.0;
-    for (int i = 0; i < kRegimes; ++i) {
+    for (int i = 0; i < n; ++i) {
         if (pi[i] > 0.0) h -= pi[i] * std::log(pi[i]);
     }
-    return h / std::log(static_cast<double>(kRegimes));
+    return h / std::log(static_cast<double>(n));
 }
 
 inline double floor_to(double x, double step) { return std::floor(x / step + 1e-9) * step; }
@@ -99,14 +102,15 @@ inline double ceil_to(double x, double step) { return std::ceil(x / step - 1e-9)
 
 inline Quotes compute_quotes(const MarketInputs& m, const RegimeInputs& reg, const QuoteConfig& cfg) {
     Quotes out;
-    if (!(m.s > 0.0) || !(cfg.gamma > 0.0) || !(cfg.tick > 0.0) || !(cfg.lot > 0.0)) {
+    if (!(m.s > 0.0) || !(cfg.gamma > 0.0) || !(cfg.tick > 0.0) || !(cfg.lot > 0.0) || reg.n < 1 ||
+        reg.n > kMaxRegimes) {
         out.reason = kBadInput;
         return out;
     }
 
     // Regime blending: variances and k mix linearly in pi.
     double var_eff = 0.0, k_eff = 0.0;
-    for (int i = 0; i < kRegimes; ++i) {
+    for (int i = 0; i < reg.n; ++i) {
         const double sig_usdt = reg.sigma_bps[i] * m.s * 1e-4;
         var_eff += reg.pi[i] * sig_usdt * sig_usdt;
         k_eff += reg.pi[i] * reg.k[i];
@@ -117,7 +121,7 @@ inline Quotes compute_quotes(const MarketInputs& m, const RegimeInputs& reg, con
     }
     // A sudden spike is not hidden by a calm regime label: use the larger.
     const double sigma = std::max(std::sqrt(var_eff), m.sigma_live);
-    const double h = normalized_entropy(reg.pi);
+    const double h = normalized_entropy(reg.pi, reg.n);
     out.sigma = sigma;
     out.k_eff = k_eff;
     out.entropy = h;
@@ -129,7 +133,7 @@ inline Quotes compute_quotes(const MarketInputs& m, const RegimeInputs& reg, con
     out.total_spread =
         as_total_spread(cfg.gamma, sigma, cfg.tau_s, k_eff) * (1.0 + cfg.c_entropy_spread * h) * cfg.spread_multiplier;
 
-    if (reg.pi[kLiquidation] > cfg.pull_threshold) {
+    if (reg.pi[reg.n - 1] > cfg.pull_threshold) {
         out.reason = kPulledLiquidation;
         return out;
     }

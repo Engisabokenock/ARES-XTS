@@ -1,10 +1,14 @@
 // The Engine behind the C interface, driven through the C functions themselves.
 
 #include <cstring>
+#include <initializer_list>
 #include <string>
+#include <vector>
 
 #include "ares/capi.h"
+#include "ares/config.hpp"
 #include "ares/engine.hpp"
+#include "ares/json.hpp"
 #include "harness.hpp"
 
 namespace {
@@ -65,7 +69,11 @@ TEST(capi_struct_layout_is_reported) {
     CHECK(ares_struct_layout(ARES_STRUCT_DECISION, out, 32) == 10);
     CHECK(out[0] == static_cast<int64_t>(sizeof(AresDecision)));
     CHECK(ares_struct_layout(ARES_STRUCT_PORTFOLIO, out, 32) == 12);
-    CHECK(ares_struct_layout(ARES_STRUCT_QUOTE_IN, out, 32) == 23);
+    CHECK(ares_struct_layout(ARES_STRUCT_QUOTE_IN, out, 32) == 24);
+    CHECK(ares_struct_layout(ARES_STRUCT_FILL, out, 32) == 13);
+    CHECK(ares_struct_layout(ARES_STRUCT_EQUITY_POINT, out, 32) == 6);
+    CHECK(ares_struct_layout(ARES_STRUCT_SIM_BUFFERS, out, 32) == 5);
+    CHECK(ares_struct_layout(ARES_STRUCT_SIM_RESULT, out, 32) == 22);
     CHECK(ares_struct_layout(99, out, 32) == -1);
     CHECK(ares_struct_layout(ARES_STRUCT_DECISION, out, 3) == -1);
 }
@@ -187,10 +195,88 @@ TEST(engine_rejects_malformed_regime_vector) {
     CHECK(d.reason == ares::kReasonPulled);  // no valid regime has arrived: stale
 }
 
-TEST(capi_sim_run_is_a_stub_with_a_status) {
+TEST(capi_sim_run_status_codes) {
     AresEvents ev;
     std::memset(&ev, 0, sizeof ev);
     AresSimResult r;
-    CHECK(ares_sim_run(&ev, "{}", "{}", &r) == ARES_ERR_NOT_IMPLEMENTED);
-    CHECK(r.status == ARES_ERR_NOT_IMPLEMENTED);
+    const std::string cfg = ares_test::repo_file("config/base.json");
+    const std::string params = ares_test::repo_file("config/params/example.json");
+    const std::string sim = ares_test::repo_file("config/sim.json");
+    CHECK(ares_sim_run(nullptr, cfg.c_str(), params.c_str(), sim.c_str(), nullptr, &r) == ARES_ERR_NULL);
+    CHECK(ares_sim_run(&ev, "{", params.c_str(), sim.c_str(), nullptr, &r) == ARES_ERR_JSON);
+    CHECK(r.status == ARES_ERR_JSON);
+    CHECK(ares_sim_run(&ev, cfg.c_str(), params.c_str(), "{\"schema\": 1}", nullptr, &r) == ARES_ERR_SCHEMA);
+    // An empty day runs and does nothing.
+    CHECK(ares_sim_run(&ev, cfg.c_str(), params.c_str(), sim.c_str(), nullptr, &r) == ARES_OK);
+    CHECK(r.status == ARES_OK && r.n_fills == 0 && r.pnl_usdt == 0.0);
+    // Columns missing for a non-empty run.
+    ev.n = 3;
+    CHECK(ares_sim_run(&ev, cfg.c_str(), params.c_str(), sim.c_str(), nullptr, &r) == ARES_ERR_NULL);
+}
+
+namespace {
+
+ares::Engine make_engine() { return ares::Engine(ares::parse_config(ares::json::parse(config_json()))); }
+
+void depth(ares::Engine& e, int64_t ts_ns, bool replace, std::initializer_list<ares::Level> bids,
+           std::initializer_list<ares::Level> asks) {
+    std::vector<double> bp, bq, ap, aq;
+    for (const auto& l : bids) bp.push_back(l.price), bq.push_back(l.qty);
+    for (const auto& l : asks) ap.push_back(l.price), aq.push_back(l.qty);
+    e.on_depth(ts_ns, replace, bp.data(), bq.data(), static_cast<int>(bp.size()), ap.data(), aq.data(),
+               static_cast<int>(ap.size()));
+}
+
+}  // namespace
+
+TEST(engine_on_depth_updates_features_per_event) {
+    auto e = make_engine();
+    depth(e, 0, true, {{50000.0, 1.0}}, {{50000.5, 1.0}});
+    CHECK(!e.features().ready);
+    // Flow that comes and goes between two decisions is still seen, event by event.
+    depth(e, 1 * kSec / 10, false, {{50000.0, 3.0}}, {});
+    CHECK(e.features().ready && e.features().ofi > 0.0);
+    depth(e, 2 * kSec / 10, false, {{50000.0, 1.0}}, {});
+    CHECK(e.features().ofi < 0.0);
+    const double ofi = e.features().ofi;
+    // decide() with no book change since does not re-feed the same state.
+    ares::Decision d;
+    e.decide(3 * kSec / 10, d);
+    CHECK(e.features().ofi == ofi);
+}
+
+TEST(engine_resync_does_not_create_flow) {
+    auto e = make_engine();
+    depth(e, 0, true, {{50000.0, 1.0}, {49999.0, 1.0}}, {{50000.5, 1.0}, {50001.0, 1.0}});
+    depth(e, 1 * kSec / 10, false, {{50000.0, 2.0}}, {});
+    CHECK(e.features().ready);
+    // A snapshot after a gap: the book moved 100 USDT and every quantity changed.
+    depth(e, 60 * kSec, true, {{50100.0, 40.0}, {50099.0, 30.0}}, {{50100.5, 9.0}, {50101.0, 8.0}});
+    CHECK(!e.features().ready);
+    depth(e, 60 * kSec + kSec / 10, false, {}, {{50100.5, 10.0}});
+    CHECK(e.features().ready);
+    CHECK(e.features().ofi < 0.0 && e.features().ofi > -1.0);  // only the 1 BTC added to the ask
+    // The single-level path: on_clear starts a resync, so decide() does not diff across it.
+    e.on_clear(0);
+    e.on_clear(1);
+    e.on_book(0, 40000.0, 100.0);
+    e.on_book(1, 40000.5, 100.0);
+    ares::Decision d;
+    e.decide(61 * kSec, d);
+    CHECK(!e.features().ready);
+}
+
+TEST(capi_on_depth_checks_its_arguments) {
+    Handle e(config_json());
+    const double px[1] = {50000.0}, qty[1] = {1.0}, apx[1] = {50000.5};
+    CHECK(ares_on_depth(nullptr, 0, 1, px, qty, 1, apx, qty, 1) == ARES_ERR_NULL);
+    CHECK(ares_on_depth(e.h, 0, 1, nullptr, qty, 1, apx, qty, 1) == ARES_ERR_NULL);
+    CHECK(ares_on_depth(e.h, 0, 1, px, qty, -1, apx, qty, 1) == ARES_ERR_VALIDATION);
+    CHECK(ares_on_depth(e.h, 0, 1, nullptr, nullptr, 0, nullptr, nullptr, 0) == ARES_OK);
+    CHECK(ares_on_depth(e.h, 0, 1, px, qty, 1, apx, qty, 1) == ARES_OK);
+    ares_load_params(e.h, params_json().c_str());
+    ares_set_regime(e.h, kCalm, 3, 0.0, 0);
+    AresDecision d;
+    ares_decide(e.h, 1 * kSec, &d);
+    CHECK(d.reason == ares::kReasonQuote);
 }

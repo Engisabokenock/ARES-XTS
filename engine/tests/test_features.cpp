@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <cmath>
+#include <random>
 
 #include "ares/features.hpp"
 #include "harness.hpp"
@@ -112,4 +114,91 @@ TEST(feature_engine_rejects_invalid_book) {
     CHECK(!fe.update(b, 0.0).ready);  // one-sided
     b.set_ask(100.0, 1.0);
     CHECK(!fe.update(b, 0.1).ready);  // locked
+}
+
+// Property: mirroring the book (a bid at p becomes an ask at C - p and vice versa)
+// swaps the roles of the two sides, so it negates the OFI and the depth imbalance
+// and reflects the microprice, on every step of a random walk.
+TEST(feature_engine_property_mirroring_the_book_negates_ofi) {
+    constexpr double C = 2000.0;  // integer prices: C - p is exact
+    std::mt19937_64 rng(11);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    ares::FeatureConfig cfg;
+    cfg.levels = 5;
+    cfg.imbalance_levels = 3;
+    ares::FeatureEngine fe(cfg), fm(cfg);
+    ares::OrderBook b, m;
+    for (int d = 1; d <= 8; ++d) {
+        b.set_bid(1000.0 - d, 1.0);
+        b.set_ask(1000.0 + d, 1.0);
+        m.set_ask(C - (1000.0 - d), 1.0);
+        m.set_bid(C - (1000.0 + d), 1.0);
+    }
+    bool negated = true, reflected = true;
+    int ready = 0, nonzero = 0;
+    for (int step = 0; step < 5000; ++step) {
+        const bool bid = u(rng) < 0.5;
+        const double qty = u(rng) < 0.3 ? 0.0 : 0.25 * std::floor(1.0 + 20.0 * u(rng));
+        const double off = std::floor(1.0 + 12.0 * u(rng));
+        if (bid) {
+            const double p = std::min(b.best_ask().price - off, 1000.0 + off - 6.0);
+            b.set_bid(p, qty);
+            m.set_ask(C - p, qty);
+        } else {
+            const double p = std::max(b.best_bid().price + off, 1000.0 - off + 6.0);
+            b.set_ask(p, qty);
+            m.set_bid(C - p, qty);
+        }
+        const double t = 0.1 * step;
+        const auto& f = fe.update(b, t);
+        const auto& g = fm.update(m, t);
+        if (f.ready != g.ready) negated = false;
+        if (!f.ready) continue;
+        ++ready;
+        if (f.ofi != 0.0) ++nonzero;
+        negated = negated && g.ofi == -f.ofi && g.imbalance == -f.imbalance;
+        reflected = reflected && std::fabs(g.microprice - (C - f.microprice)) < 1e-9;
+    }
+    CHECK(negated);
+    CHECK(reflected);
+    CHECK(ready > 4000);
+    CHECK(nonzero > 2000);
+}
+
+// A resync or an invalid book in between: no OFI or return is computed across the
+// break, ready drops until two valid states are seen again, and the variance EWMA
+// keeps its history instead of starting from zero.
+TEST(feature_engine_does_not_diff_across_a_break) {
+    ares::FeatureConfig cfg;
+    cfg.levels = 2;
+    ares::FeatureEngine fe(cfg);
+    auto b = sample_book();
+    fe.update(b, 0.0);
+    b.set_bid(100.0, 3.0);  // a little flow so var_rate and the |OFI| EWMA are live
+    b.set_ask(101.0, 0.0);
+    b.set_ask(100.5, 1.0);
+    const double var_before = fe.update(b, 0.1).var_rate;
+    CHECK(fe.last().ready && var_before > 0.0);
+
+    // The book goes one-sided (mid-resync), then comes back completely different.
+    ares::OrderBook half;
+    half.set_bid(100.0, 1.0);
+    CHECK(!fe.update(half, 0.2).ready);
+    ares::OrderBook fresh;
+    fresh.set_bid(90.0, 50.0);
+    fresh.set_ask(91.0, 70.0);
+    const auto& f = fe.update(fresh, 0.3);
+    CHECK(!f.ready);                          // first state after the break
+    CHECK_NEAR(f.var_rate, var_before, 0.0);  // history kept, no return across the gap
+    fresh.set_bid(90.0, 51.0);
+    const auto& g = fe.update(fresh, 0.4);
+    CHECK(g.ready);
+    CHECK_NEAR(g.ofi, (1.0 / 1.7) * 1.0, 1e-12);  // only the 1 BTC of new flow (w0 = 1/1.7)
+
+    // break_continuity() does the same for a resync the engine is told about.
+    fe.break_continuity();
+    CHECK(!fe.last().ready);
+    fresh.set_bid(90.0, 500.0);
+    CHECK(!fe.update(fresh, 0.5).ready);
+    CHECK(fe.update(fresh, 0.6).ofi == 0.0);
 }

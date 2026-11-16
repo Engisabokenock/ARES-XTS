@@ -2,12 +2,15 @@
 // One trading engine: book, features, Hawkes intensities, portfolio, risk and
 // the quote decision. This is what the C interface (ares/capi.h) wraps.
 //
-// Time: the book and regime calls carry no timestamp (contract), so each is
-// stamped with the time of the next decide() call. Staleness is therefore
-// measured to within one decision interval.
+// Time: on_depth carries the event time and updates the features per event. The
+// single-level book calls and the regime call carry no timestamp, so they are
+// stamped with the time of the next decide() call; staleness is measured to
+// within one decision interval either way.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <string>
@@ -17,6 +20,7 @@
 #include "ares/features.hpp"
 #include "ares/hawkes.hpp"
 #include "ares/orderbook.hpp"
+#include "ares/params.hpp"
 #include "ares/portfolio.hpp"
 #include "ares/quoting.hpp"
 #include "ares/risk.hpp"
@@ -44,8 +48,6 @@ enum DecisionReason : int {
     kReasonNoQuote = 6,  // formula declined both sides (fee floor, caps, limits): see quote_flags
 };
 
-enum Health : int { kHealthGreen = 0, kHealthAmber = 1, kHealthRed = 2, kHealthStop = 3 };
-
 enum KillReason : int { kKillNone = 0, kKillManual = 1, kKillRisk = 2, kKillHealth = 3 };
 
 struct Decision {
@@ -55,7 +57,7 @@ struct Decision {
     double ask_qty_btc = 0.0;  // 0 = no ask
     double market_qty_btc = 0.0;
     int cancel_all = 0;
-    int market_side = 0;  // +1 buy, -1 sell, 0 none (unwind slices arrive with the unwind scheduler)
+    int market_side = 0;  // +1 buy, -1 sell, 0 none: the kill switch's flattening order
     int reason = kReasonNoParams;
     int quote_flags = 0;  // QuoteReason bits from the formula
 };
@@ -80,7 +82,13 @@ public:
         : cfg_(std::move(cfg)),
           features_(cfg_.features),
           portfolio_(cfg_.start_cash_usdt),
-          risk_(RiskLimits{}, cfg_.start_cash_usdt) {}
+          risk_(RiskLimits{}, cfg_.start_cash_usdt) {
+        book_.set_max_levels(std::max({kBookMaxLevels, cfg_.features.levels, cfg_.features.imbalance_levels}));
+    }
+
+    // Depth kept per side (OrderBook::set_max_levels): far beyond the levels read by
+    // the features and any realistic sweep, small enough that a deep insert is cheap.
+    static constexpr std::size_t kBookMaxLevels = 1000;
 
     const EngineConfig& config() const { return cfg_; }
     const std::optional<Params>& params() const { return params_; }
@@ -100,6 +108,15 @@ public:
         lim.max_orders_per_min = cfg_.max_orders_per_min;
         lim.pull_threshold = p.pull_liquidation;
         lim.stale_s = cfg_.stale_s;
+        if (!params_ || params_->n_states != p.n_states) {
+            // A different number of regimes: the old vector means nothing. Quoting waits
+            // (stale regime -> pulled) until Python sends one with the new K.
+            n_states_ = p.n_states;
+            std::fill(std::begin(pi_), std::end(pi_), 0.0);
+            pi_[0] = 1.0;
+            regime_ts_s_ = -std::numeric_limits<double>::infinity();
+            regime_dirty_ = false;
+        }
         params_ = p;
         risk_.set_limits(lim);
         if (p.hawkes) {
@@ -111,6 +128,24 @@ public:
         return kOk;
     }
 
+    // One exchange depth event (a diff message, or a snapshot when replace is set),
+    // applied whole and then fed to the features once at the event's time: the OFI
+    // sees every book event, never a half-applied message. A snapshot replaces both
+    // sides and is not diffed against the book it replaces. qty 0 removes a level.
+    void on_depth(std::int64_t ts_ns, bool replace, const double* bid_px, const double* bid_qty, int n_bid,
+                  const double* ask_px, const double* ask_qty, int n_ask) {
+        if (replace) {
+            book_.clear();
+            features_.break_continuity();
+        }
+        for (int i = 0; i < n_bid; ++i) book_.set_bid(bid_px[i], bid_qty[i]);
+        for (int i = 0; i < n_ask; ++i) book_.set_ask(ask_px[i], ask_qty[i]);
+        book_dirty_ = true;
+        features_.update(book_, static_cast<double>(ts_ns) * 1e-9);
+        features_stale_ = false;
+    }
+
+    // Single-level form (no timestamp): the features catch up at the next decide().
     // side 0 = bid, 1 = ask; qty 0 removes the level.
     void on_book(int side, double px_usdt, double qty_btc) {
         if (side == 0)
@@ -118,13 +153,18 @@ public:
         else
             book_.set_ask(px_usdt, qty_btc);
         book_dirty_ = true;
+        features_stale_ = true;
     }
 
+    // A side is about to be rebuilt (resync): the next book is not diffed against this one.
     void on_clear(int side) {
-        for (const auto& l : (side == 0 ? book_.bids(book_.bid_levels()) : book_.asks(book_.ask_levels()))) {
-            on_book(side, l.price, 0.0);
-        }
+        if (side == 0)
+            book_.clear_bids();
+        else
+            book_.clear_asks();
+        features_.break_continuity();
         book_dirty_ = true;
+        features_stale_ = true;
     }
 
     // aggressor +1 = buyer lifted the ask, -1 = seller hit the bid.
@@ -134,18 +174,30 @@ public:
         if (params_ && params_->hawkes) hawkes_.on_event(t, aggressor > 0 ? kMarketBuy : kMarketSell);
     }
 
+    // pi must have one entry per regime of the loaded parameter file (any K from 1 to
+    // kMaxRegimes before a file is loaded) and sum to 1; anything else is ignored, so
+    // the previous vector ages and the staleness guard takes over.
     void set_regime(const double* pi, int n, double entropy, int health) {
-        if (pi == nullptr || n != kRegimes) return;
+        if (pi == nullptr || n < 1 || n > kMaxRegimes) return;
+        if (params_ && n != params_->n_states) return;
         double sum = 0.0;
-        for (int i = 0; i < kRegimes; ++i) {
+        for (int i = 0; i < n; ++i) {
             if (!(pi[i] >= 0.0)) return;
             sum += pi[i];
         }
         if (!(std::fabs(sum - 1.0) < 1e-6)) return;
-        for (int i = 0; i < kRegimes; ++i) pi_[i] = pi[i];
+        n_states_ = n;
+        std::fill(std::begin(pi_), std::end(pi_), 0.0);
+        for (int i = 0; i < n; ++i) pi_[i] = pi[i];
         entropy_ = entropy;
         health_ = health;
         regime_dirty_ = true;
+        if (health_ >= kHealthStop) kill(kKillHealth);
+    }
+
+    // Model-health level alone (no new regime vector, so the regime's age is unchanged).
+    void set_health(int health) {
+        health_ = health;
         if (health_ >= kHealthStop) kill(kKillHealth);
     }
 
@@ -166,38 +218,48 @@ public:
             out.reason = kReasonNoParams;
             return kOk;
         }
-        const Features& f = features_.update(book_, now);
+        // Only a book changed through on_book/on_clear needs an update here; on_depth
+        // already fed every event, and an unchanged book is not a new observation.
+        if (features_stale_) {
+            features_.update(book_, now);
+            features_stale_ = false;
+        }
+        const Features& f = features_.last();
         if (!book_.valid()) {
             out.reason = kReasonBookInvalid;
             return kOk;
         }
         mark_usdt_ = f.microprice;
         const double equity = portfolio_.equity(mark_usdt_);
-        const RiskState rs = risk_.on_update(now, equity, pi_[kLiquidation], book_ts_s_, regime_ts_s_);
+        const Params& p = *params_;
+        const RiskState rs =
+            risk_.on_update(now, equity, pi_[p.liquidation_state()], book_ts_s_, regime_ts_s_, health_);
         if (rs == RiskState::Killed) {
-            if (kill_reason_ == kKillNone) kill_reason_ = kKillRisk;
+            if (kill_reason_ == kKillNone) kill_reason_ = health_ >= kHealthStop ? kKillHealth : kKillRisk;
             out.reason = kReasonKilled;
-            return kOk;
-        }
-        if (health_ >= kHealthRed) {
-            out.reason = kReasonHealthRed;
+            // Kill switch: cancel everything and flatten with one market order.
+            const FlattenOrder fl = risk_.flatten_order(portfolio_.inventory(), cfg_.lot_btc);
+            if (fl.send) {
+                out.market_side = fl.side == Side::Buy ? 1 : -1;
+                out.market_qty_btc = fl.qty_btc;
+            }
             return kOk;
         }
         if (rs == RiskState::Pulled) {
-            out.reason = kReasonPulled;
+            out.reason = risk_.pull_cause() == PullCause::HealthRed ? kReasonHealthRed : kReasonPulled;
             return kOk;
         }
 
-        const Params& p = *params_;
         RegimeInputs reg;
+        reg.n = p.n_states;
         const bool fallback = now - regime_ts_s_ > cfg_.regime_fallback_s;
         double sig_max = 0.0, k_min = std::numeric_limits<double>::infinity();
-        for (int i = 0; i < kRegimes; ++i) {
+        for (int i = 0; i < reg.n; ++i) {
             reg.pi[i] = pi_[i];
             sig_max = std::fmax(sig_max, p.sigma_bps[static_cast<std::size_t>(i)]);
             k_min = std::fmin(k_min, p.fill_k[static_cast<std::size_t>(i)]);
         }
-        for (int i = 0; i < kRegimes; ++i) {
+        for (int i = 0; i < reg.n; ++i) {
             // A late regime vector falls back to the most conservative regime's parameters.
             reg.sigma_bps[i] = fallback ? sig_max : p.sigma_bps[static_cast<std::size_t>(i)];
             reg.k[i] = fallback ? k_min : p.fill_k[static_cast<std::size_t>(i)];
@@ -275,6 +337,14 @@ public:
     }
 
     double hawkes_intensity(std::size_t type) const { return hawkes_.intensity(type); }
+    int n_states() const { return n_states_; }
+    const double* regime() const { return pi_; }
+    int health() const { return health_; }
+    const RiskManager& risk() const { return risk_; }
+    RiskManager& risk() { return risk_; }
+    double mark() const { return mark_usdt_; }
+    const Features& features() const { return features_.last(); }
+    const OrderBook& book() const { return book_; }
 
 private:
     EngineConfig cfg_;
@@ -284,11 +354,13 @@ private:
     RiskManager risk_;
     Hawkes4 hawkes_;
     std::optional<Params> params_;
-    double pi_[kRegimes] = {1.0, 0.0, 0.0};
+    int n_states_ = 3;
+    double pi_[kMaxRegimes] = {1.0, 0.0, 0.0, 0.0};
     double entropy_ = 0.0;
     int health_ = kHealthGreen;
     int kill_reason_ = kKillNone;
     bool book_dirty_ = false;
+    bool features_stale_ = true;  // the book changed since the features last saw it
     bool regime_dirty_ = false;
     double book_ts_s_ = -std::numeric_limits<double>::infinity();
     double regime_ts_s_ = -std::numeric_limits<double>::infinity();
