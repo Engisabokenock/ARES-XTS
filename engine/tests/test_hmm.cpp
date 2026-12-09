@@ -84,7 +84,7 @@ TEST(hmm_online_filter_matches_the_forward_recursion) {
     double m0 = 67000.0;
     for (std::size_t t = 0; t < sizeof(xs) / sizeof(xs[0]); ++t) {
         const double m1 = m0 * std::exp(xs[t] / 1e4);
-        double out[kK], stats[4];
+        double out[kK] = {}, stats[4] = {};
         CHECK(f.step(m0, m1, out, stats));
         // By hand: predict (no transition on the first step after reset), weigh, normalise.
         if (t > 0) {
@@ -134,7 +134,7 @@ TEST(hmm_online_filter_survives_returns_far_in_the_tails) {
     ares::hmm::OnlineFilter f(kK, 1, kA, kMean, kLogw, kVar);
     const double pi0[] = {0.999, 0.001};
     f.reset(pi0);
-    double out[kK], stats[4];
+    double out[kK] = {}, stats[4] = {};
     CHECK(f.step(67000.0, 67000.0 * std::exp(0.2), out, stats));
     CHECK(std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(stats[1]));
     CHECK(std::fabs(out[0] + out[1] - 1.0) < 1e-12);

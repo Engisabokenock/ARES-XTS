@@ -33,6 +33,7 @@ export interface ExecutionGatewayOptions {
   cfg: GatewayConfig;
   toEngine: (msg: WireMessage) => boolean; // false when the engine is not connected
   cancelWhenBlind?: boolean; // default true
+  orderRetainMs?: number; // how long finished orders stay resolvable (default 1 h)
   log?: (msg: string) => void;
   WebSocketImpl?: typeof WebSocket;
   fetchImpl?: typeof fetch;
@@ -100,6 +101,7 @@ export class ExecutionGateway {
     this.tracker = new OrderTracker({
       symbol: this.o.symbol,
       quoteAsset: this.rules.quoteAsset,
+      retainMs: this.o.orderRetainMs,
       emit: (m) => {
         this.o.toEngine(m);
       },

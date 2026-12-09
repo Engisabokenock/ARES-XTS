@@ -7,7 +7,8 @@
 //
 //   npm run execute -- --venue testnet --orders on     # engine link + market data + order execution
 //   npm run execute -- --venue mock --orders on        # the same against the in-process mock venue
-//        mock only: [--mock-maker-fee 0.001] [--mock-taker-fee 0.001] [--mock-step-ms 100] [--port 0]
+//        [--order-retain-s 3600]  how long finished orders stay resolvable for late reports
+//        mock only: [--mock-maker-fee 0.001] [--mock-taker-fee 0.001] [--mock-step-ms 100] [--mock-history 20000] [--port 0]
 //
 // Orders are off unless --orders on (or ARES_ORDERS=on); mainnet orders also need
 // ALLOW_MAINNET_ORDERS=I_UNDERSTAND_REAL_MONEY. Market data and orders always come
@@ -174,6 +175,16 @@ async function record(argv: string[]): Promise<void> {
 }
 
 async function execute(argv: string[]): Promise<void> {
+  // An optional positive number flag (an integer when asked); absent means the default.
+  const positive = (name: string, integer = false): number | undefined => {
+    const v = argValue(argv, name);
+    if (v === undefined) return undefined;
+    const x = Number(v);
+    if (!Number.isFinite(x) || x <= 0 || (integer && !Number.isInteger(x)))
+      throw new Error(`--${name} must be a positive ${integer ? 'integer' : 'number'}`);
+    return x;
+  };
+  const retainS = positive('order-retain-s');
   const base = loadBaseConfig();
   const venue = argValue(argv, 'venue') ?? process.env.ARES_MARKET_DATA ?? 'mock';
   if (!['mock', 'testnet', 'mainnet'].includes(venue)) throw new Error(`unknown venue: ${venue}`);
@@ -247,6 +258,7 @@ async function execute(argv: string[]): Promise<void> {
       stepMs: Number(argValue(argv, 'mock-step-ms') ?? 100),
       makerFee: fee('mock-maker-fee'),
       takerFee: fee('mock-taker-fee'),
+      history: positive('mock-history', true),
       market: feed,
     });
     ({ restUrl, wsUrl } = await mock.start());
@@ -278,6 +290,7 @@ async function execute(argv: string[]): Promise<void> {
       wsUrl,
       signer,
       cfg: base.gateway,
+      orderRetainMs: retainS === undefined ? undefined : retainS * 1000,
       toEngine: (m) => link.send(m),
       log: (m) => console.log(`[orders] ${m}`),
     });

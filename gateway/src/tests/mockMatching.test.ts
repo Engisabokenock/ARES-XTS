@@ -3,8 +3,9 @@ import { test } from 'node:test';
 
 import { HISTORY_ORDERS, HISTORY_TRADES, MatchingEngine, VenueError } from '../mock/matching.ts';
 
-const engine = (): MatchingEngine =>
+const engine = (history?: number): MatchingEngine =>
   new MatchingEngine({
+    history,
     symbol: 'BTCUSDT',
     base: 'BTC',
     quote: 'USDT',
@@ -47,4 +48,17 @@ test('order and trade history stay bounded and keep open and recent orders', () 
   assert.deepEqual(m.myTrades(first), []);
   assert.equal(m.orderCount(), 1);
   assert.equal(m.stats.fills, n);
+});
+
+test('a smaller history cap is honoured (soak tests reach it in minutes)', () => {
+  const m = engine(100);
+  const ids: number[] = [];
+  for (let i = 0; i < 250; i++) {
+    ids.push(quote(m, `q-${i}`));
+    m.hit(`q-${i}`);
+  }
+  assert.equal(m.getOrder({ orderId: ids[ids.length - 1] }).status, 'FILLED');
+  assert.throws(() => m.getOrder({ orderId: ids[100] }), VenueError);
+  assert.deepEqual(m.myTrades(ids[100]), []);
+  assert.equal(m.myTrades(ids[ids.length - 1]).length, 1);
 });

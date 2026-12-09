@@ -67,6 +67,7 @@ export interface MatchingOptions {
   takerFee: number;
   now?: () => number;
   onEvent?: (ev: Record<string, unknown>) => void; // execution reports and account updates
+  history?: number; // orders and trades kept for lookups (default HISTORY_ORDERS / HISTORY_TRADES)
 }
 
 // Order and trade history kept for lookups (GET /api/v3/order, myTrades). Bounded, so a
@@ -431,9 +432,10 @@ export class MatchingEngine {
   // Keeps an order for lookups; the oldest closed orders go once the history is full.
   private remember(x: MockOrder): void {
     this.all.set(x.orderId, x);
-    if (this.all.size <= HISTORY_ORDERS) return;
+    const cap = this.o.history ?? HISTORY_ORDERS;
+    if (this.all.size <= cap) return;
     for (const [id, o] of this.all) {
-      if (this.all.size <= HISTORY_ORDERS * 0.9) break;
+      if (this.all.size <= cap * 0.9) break;
       if (!this.orders.has(id) && o !== x) this.all.delete(id);
     }
   }
@@ -460,8 +462,8 @@ export class MatchingEngine {
       isBuyer: buyer,
       isMaker: maker,
     });
-    if (this.trades.length > HISTORY_TRADES)
-      this.trades.splice(0, this.trades.length - Math.floor(HISTORY_TRADES * 0.9));
+    const cap = this.o.history ?? HISTORY_TRADES;
+    if (this.trades.length > cap) this.trades.splice(0, this.trades.length - Math.floor(cap * 0.9));
     this.stats.fills += 1;
     if (maker) this.stats.makerFills += 1;
     else this.stats.takerFills += 1;

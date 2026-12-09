@@ -32,6 +32,23 @@ def test_memory_verdict():
     assert not memory_verdict(t[:2], flat[:2], 0.0, 1.0, 16.0)["ok"]
 
 
+def test_memory_verdict_on_a_short_run_judges_the_rise_not_the_slope():
+    # A V8 heap over a few minutes: high, a 12 MB GC drop, then a climb back to about the start.
+    t = np.arange(90.0, 181.0, 5.0)
+    saw = np.where(t < 110.0, 140.0, 128.0 + (t - 110.0) * 0.18)
+    v = memory_verdict(t, saw, 90.0, 1.0, 16.0)
+    assert v["slope_mb_per_h"] > 50.0  # the fitted slope says "leak" (limit 1 MB/h); the run says flat
+    assert v["ok"] and abs(v["rise_mb"]) < 4.0
+    # A real short-run leak still fails: 8 MB higher at the end than at the start.
+    leak = 128.0 + (t - 90.0) * (8.0 / 90.0)
+    v = memory_verdict(t, leak, 90.0, 1.0, 16.0)
+    assert not v["ok"] and v["rise_mb"] > 4.0
+    # From an hour on, the slope decides even when the end lands near the start.
+    t_long = np.arange(0.0, 7200.0, 60.0)
+    creep = 100.0 + t_long / 3600.0 * 3.0
+    assert not memory_verdict(t_long, creep, 0.0, 1.0, 16.0)["ok"]
+
+
 @pytest.mark.slow
 @pytest.mark.skipif(shutil.which("node") is None or not TSX.exists(), reason="node or gateway dependencies missing")
 def test_short_soak_keeps_memory_flat_and_misses_no_heartbeat(tmp_path):

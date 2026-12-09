@@ -373,6 +373,7 @@ private:
     // Price volatility for the schedule: the live estimate or the most volatile
     // regime's, whichever is larger (the conservative choice unwinds faster).
     void start_unwind(double now, double floor_btc, double sigma_live, bool ready) {
+        if (!params_) return;  // never without parameters: decide() returns before quoting
         const Params& p = *params_;
         double sig_bps = 0.0;
         for (int i = 0; i < p.n_states; ++i) sig_bps = std::fmax(sig_bps, p.sigma_bps[static_cast<std::size_t>(i)]);

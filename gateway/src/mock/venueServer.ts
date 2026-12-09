@@ -32,6 +32,7 @@ export interface MockVenueOptions {
   balances?: Record<string, number>;
   market?: Partial<SourceHandlers>; // also receive the market data (e.g. a gateway under test)
   now?: () => number;
+  history?: number; // orders and trades kept for lookups (soak tests shrink it to reach the cap)
 }
 
 type Fault = 'drop-after' | 'drop-before' | 'http500';
@@ -86,6 +87,7 @@ export class MockVenue {
       takerFee: o.takerFee ?? 0.001,
       now: this.now,
       onEvent: (ev) => this.push(ev),
+      history: o.history,
     });
   }
 

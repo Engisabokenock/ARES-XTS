@@ -96,8 +96,31 @@ const char* kSim =
     R"({"schema": 1, "place_latency_ms": 50, "cancel_latency_ms": 50, "report_latency_ms": 50,
         "decision_interval_ms": 100, "exchange_orders_per_10s": 50, "flatten_on_kill": true, "equity_sample_ms": 1000})";
 
-bool same(const AresDecisionRecord& a, const AresDecisionRecord& b) { return std::memcmp(&a, &b, sizeof a) == 0; }
-bool same(const AresAction& a, const AresAction& b) { return std::memcmp(&a, &b, sizeof a) == 0; }
+// Bit-exact equality, member by member (a double compares by its bit pattern, so -0.0 and 0.0
+// differ, as they would in the records' bytes).
+uint64_t bits(double x) {
+    uint64_t u = 0;
+    std::memcpy(&u, &x, sizeof u);
+    return u;
+}
+
+bool same(const AresDecisionRecord& a, const AresDecisionRecord& b) {
+    return a.ts_ns == b.ts_ns && bits(a.bid_px_usdt) == bits(b.bid_px_usdt) &&
+           bits(a.bid_qty_btc) == bits(b.bid_qty_btc) && bits(a.ask_px_usdt) == bits(b.ask_px_usdt) &&
+           bits(a.ask_qty_btc) == bits(b.ask_qty_btc) && bits(a.market_qty_btc) == bits(b.market_qty_btc) &&
+           a.reason == b.reason && a.quote_flags == b.quote_flags && a.plan_flags == b.plan_flags &&
+           a.market_side == b.market_side && a.market_cause == b.market_cause && a.cancel_all == b.cancel_all &&
+           a.n_cancels == b.n_cancels && a.n_places == b.n_places && a.n_market == b.n_market &&
+           a.n_risk_rejected == b.n_risk_rejected && a.risk_state == b.risk_state && a.reserved == b.reserved;
+}
+
+bool same(const AresAction& a, const AresAction& b) {
+    return a.ts_ns == b.ts_ns && a.order_id == b.order_id && bits(a.px_usdt) == bits(b.px_usdt) &&
+           bits(a.qty_btc) == bits(b.qty_btc) && a.type == b.type && a.side == b.side;
+}
+// Every member is compared above: a new field changes the size and fails here.
+static_assert(sizeof(AresDecisionRecord) == 6 * 8 + 12 * 4, "update same(AresDecisionRecord)");
+static_assert(sizeof(AresAction) == 4 * 8 + 2 * 4, "update same(AresAction)");
 
 // The replay loop: exactly the order of operations of run_backtest, through the C API.
 void replay(const Day& d, const std::string& cfg, const std::string& params, std::vector<AresDecisionRecord>& recs,

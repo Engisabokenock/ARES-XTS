@@ -55,7 +55,7 @@ struct StepRecord {
 
 class Trader {
 public:
-    Trader(EngineConfig cfg, TraderOptions opt) : cfg_(cfg), opt_(opt), eng_(cfg), qm_(qm_config(cfg, 0.0)) {}
+    Trader(const EngineConfig& cfg, TraderOptions opt) : cfg_(cfg), opt_(opt), eng_(cfg), qm_(qm_config(cfg, 0.0)) {}
 
     int load_params(const Params& p, std::string* why = nullptr) {
         const int st = eng_.load_params(p, why);

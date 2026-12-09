@@ -116,6 +116,9 @@ class SoakReport:
     passed: bool = False
 
 
+SHORT_RUN_H = 1.0  # judged window shorter than this: the end-to-start rise decides, not the slope
+
+
 def memory_verdict(
     t_s: np.ndarray, mb: np.ndarray, warmup_s: float, max_slope_mb_h: float, max_growth_mb: float
 ) -> dict[str, Any]:
@@ -124,16 +127,21 @@ def memory_verdict(
         return {"ok": False, "why": "too few samples after the warm-up"}
     t, m = t_s[keep], mb[keep]
     slope_per_s = float(np.polyfit(t, m, 1)[0]) if np.ptp(t) > 0 else 0.0
-    base = float(np.median(m[: max(1, len(m) // 5)]))
+    fifth = max(1, len(m) // 5)
+    base = float(np.median(m[:fifth]))
     growth = float(m.max() - base)
+    rise = float(np.median(m[-fifth:]) - base)  # where memory ends against where it started
     slope_h = slope_per_s * 3600.0
-    # A short run cannot resolve a slope in MB per hour: there the absolute rise decides.
+    # A run shorter than SHORT_RUN_H cannot resolve a slope in MB per hour: a garbage-collected
+    # heap is a sawtooth, and over minutes the fitted slope follows its phase (a GC drop just
+    # after the warm-up reads as hundreds of MB an hour). There the end-to-start rise decides.
     span_h = float(np.ptp(t)) / 3600.0
-    slope_ok = slope_h <= max_slope_mb_h or slope_h * span_h <= max_growth_mb / 4
+    slope_ok = slope_h <= max_slope_mb_h or (span_h < SHORT_RUN_H and rise <= max_growth_mb / 4)
     ok = slope_ok and growth <= max_growth_mb
     return {
         "ok": bool(ok),
         "slope_mb_per_h": slope_h,
+        "rise_mb": rise,
         "growth_mb": growth,
         "base_mb": base,
         "max_mb": float(m.max()),
@@ -152,7 +160,12 @@ def run_soak(
     max_growth_mb: float = 16.0,
     log_dir: Path | None = None,
     progress: bool = False,
+    order_retain_s: float | None = None,
+    mock_history: int | None = None,
 ) -> SoakReport:
+    """order_retain_s and mock_history shrink the gateway's two bounded caches (finished orders,
+    default 1 h; the mock venue's history, default 20,000) so that a run of minutes reaches their
+    caps during the warm-up; a 48-hour run leaves the defaults."""
     sys.path.insert(0, str(REPO_ROOT / "strategy" / "tests"))
     from ares.backtest import mm_backtest as B
     from ares.core import engine as E
@@ -182,6 +195,8 @@ def run_soak(
             "0.001",
             "--mock-step-ms",
             str(mock_step_ms),
+            *(["--order-retain-s", str(order_retain_s)] if order_retain_s is not None else []),
+            *(["--mock-history", str(mock_history)] if mock_history is not None else []),
         ],
         cwd=GATEWAY,
         stdout=subprocess.PIPE,
@@ -191,6 +206,7 @@ def run_soak(
     )
     port: list[int] = []
     lost = [0]
+    lost_reasons: list[str] = []  # the first few, for the report
     tail: list[str] = []
 
     def read() -> None:
@@ -200,8 +216,12 @@ def run_soak(
             del tail[:-50]  # bounded: a 48-hour run keeps only the last lines
             if m := re.search(r"engine link listening on [\d.]+:(\d+)", line):
                 port.append(int(m.group(1)))
-            if "engine lost" in line:
+            # One line per event: index.ts prints "engine lost: <reason>"; the cancel-all that
+            # follows ("engine lost (<reason>): ...") is the same event.
+            if m := re.search(r"engine lost: (.*)", line):
                 lost[0] += 1
+                if len(lost_reasons) < 10:
+                    lost_reasons.append(m.group(1).strip()[:200])
 
     threading.Thread(target=read, daemon=True).start()
     t_wait = time.monotonic()
@@ -290,6 +310,10 @@ def run_soak(
             time.sleep(min(0.2, max(0.0, min(next_sample, next_kill, next_health) - time.monotonic())))
     finally:
         elapsed = time.monotonic() - t0
+        # Count before stopping: closing the link makes the gateway report the engine lost,
+        # which is the shutdown, not a failure.
+        lost_during_run = lost[0]
+        reasons = list(lost_reasons)
         stop.set()
         th.join(10)
         proc.terminate()
@@ -322,8 +346,9 @@ def run_soak(
         "sent": last.heartbeats_sent,
         "expected_at_least": int(0.9 * expected),
         "missed": last.heartbeats_missed,
-        "gateway_engine_lost": lost[0],
-        "ok": last.heartbeats_missed == 0 and lost[0] == 0 and last.heartbeats_sent >= int(0.9 * expected),
+        "gateway_engine_lost": lost_during_run,
+        "lost_reasons": reasons,
+        "ok": last.heartbeats_missed == 0 and lost_during_run == 0 and last.heartbeats_sent >= int(0.9 * expected),
     }
     rep.passed = bool(
         not rep.errors
@@ -347,6 +372,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--warmup-frac", type=float, default=0.1, help="share of the run before memory is judged")
     ap.add_argument("--max-slope-mb-per-h", type=float, default=1.0)
     ap.add_argument("--max-growth-mb", type=float, default=16.0)
+    ap.add_argument("--order-retain-s", type=float, default=None, help="gateway: finished-order retention")
+    ap.add_argument("--mock-history", type=int, default=None, help="mock venue: orders and trades kept")
     ap.add_argument("--report", default=None, help="JSON report path (default data/reports/soak/<start>.json)")
     args = ap.parse_args(argv)
     if not TSX.exists():
@@ -364,6 +391,8 @@ def main(argv: list[str] | None = None) -> int:
         max_growth_mb=args.max_growth_mb,
         log_dir=DATA_DIR / "logs" / "soak",
         progress=True,
+        order_retain_s=args.order_retain_s,
+        mock_history=args.mock_history,
     )
     out = Path(args.report) if args.report else DATA_DIR / "reports" / "soak" / f"{rep.started.replace(':', '')}.json"
     out.parent.mkdir(parents=True, exist_ok=True)

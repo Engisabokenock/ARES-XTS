@@ -14,8 +14,6 @@
 
 namespace {
 
-using ares::Side;
-
 ares::EngineConfig unwind_config() {
     auto c = ares::parse_config(ares::json::parse(ares_test::repo_file("config/base.json")));
     c.require_validation = false;
