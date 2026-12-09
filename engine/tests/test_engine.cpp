@@ -66,14 +66,18 @@ TEST(capi_abi_and_bad_config) {
 
 TEST(capi_struct_layout_is_reported) {
     int64_t out[32];
-    CHECK(ares_struct_layout(ARES_STRUCT_DECISION, out, 32) == 10);
+    CHECK(ares_struct_layout(ARES_STRUCT_DECISION, out, 32) == 11);
     CHECK(out[0] == static_cast<int64_t>(sizeof(AresDecision)));
     CHECK(ares_struct_layout(ARES_STRUCT_PORTFOLIO, out, 32) == 12);
     CHECK(ares_struct_layout(ARES_STRUCT_QUOTE_IN, out, 32) == 24);
     CHECK(ares_struct_layout(ARES_STRUCT_FILL, out, 32) == 13);
     CHECK(ares_struct_layout(ARES_STRUCT_EQUITY_POINT, out, 32) == 6);
-    CHECK(ares_struct_layout(ARES_STRUCT_SIM_BUFFERS, out, 32) == 5);
-    CHECK(ares_struct_layout(ARES_STRUCT_SIM_RESULT, out, 32) == 22);
+    CHECK(ares_struct_layout(ARES_STRUCT_SIM_BUFFERS, out, 32) == 9);
+    CHECK(ares_struct_layout(ARES_STRUCT_SIM_RESULT, out, 32) == 25);
+    CHECK(ares_struct_layout(ARES_STRUCT_DECISION_RECORD, out, 32) == 19);
+    CHECK(ares_struct_layout(ARES_STRUCT_ACTION, out, 32) == 7);
+    CHECK(ares_struct_layout(ARES_STRUCT_REPORT, out, 32) == 10);
+    CHECK(ares_struct_layout(ARES_STRUCT_ORDER_VIEW, out, 32) == 7);
     CHECK(ares_struct_layout(99, out, 32) == -1);
     CHECK(ares_struct_layout(ARES_STRUCT_DECISION, out, 3) == -1);
 }

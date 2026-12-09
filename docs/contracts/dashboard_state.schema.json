@@ -1,16 +1,16 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "ares-xts/dashboard/state/2",
+  "$id": "ares-xts/dashboard/state/3",
   "title": "GET /api/state (and each /api/stream event)",
-  "description": "Contract 4. Full snapshot for the dashboard. Served by strategy/ares/api/server.py, consumed by dashboard/src/api.ts.",
+  "description": "Contract 4. Full snapshot for the dashboard, built by the live loop (strategy/ares/live/runner.py). Served by strategy/ares/api/server.py, consumed by dashboard/src/api.ts. v3 (M7) adds alarms, reds_today, orders, counters and shadow.",
   "type": "object",
-  "required": ["v", "ts_ms", "symbol", "book", "quotes", "inventory_btc", "pnl", "regime", "health", "risk_state", "limits", "params_version"],
+  "required": ["v", "ts_ms", "symbol", "book", "quotes", "inventory_btc", "pnl", "regime", "health", "risk_state", "limits", "params_version", "alarms", "reds_today", "orders", "counters", "shadow"],
   "additionalProperties": false,
   "$defs": {
     "num_or_null": { "type": ["number", "null"] }
   },
   "properties": {
-    "v": { "const": 2 },
+    "v": { "const": 3 },
     "ts_ms": { "type": "integer", "minimum": 0 },
     "symbol": { "type": "string", "minLength": 1 },
     "book": {
@@ -66,6 +66,51 @@
         "max_drawdown": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1 }
       }
     },
-    "params_version": { "type": ["string", "null"] }
+    "params_version": { "type": ["string", "null"] },
+    "alarms": {
+      "type": "object", "additionalProperties": { "type": "boolean" }, "propertyNames": { "pattern": "^[a-z0-9_]{1,40}$" },
+      "description": "health monitors that have reported, true while alarming (hmm_cusum, hmm_pit, market_w1, fill_brier)"
+    },
+    "reds_today": { "type": "integer", "minimum": 0, "description": "red health levels in the current UTC day; the second one stops trading" },
+    "orders": {
+      "type": "array", "maxItems": 64, "description": "the engine's working quotes",
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["side", "price_usdt", "remaining_btc"],
+        "properties": {
+          "side": { "enum": ["BUY", "SELL"] },
+          "price_usdt": { "type": "number" },
+          "remaining_btc": { "type": "number", "minimum": 0 }
+        }
+      }
+    },
+    "counters": {
+      "type": "object", "additionalProperties": false,
+      "required": ["decisions", "fills", "rejects", "reconciles", "heartbeats_missed"],
+      "properties": {
+        "decisions": { "type": "integer", "minimum": 0 },
+        "fills": { "type": "integer", "minimum": 0 },
+        "rejects": { "type": "integer", "minimum": 0 },
+        "reconciles": { "type": "integer", "minimum": 0 },
+        "heartbeats_missed": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "shadow": {
+      "description": "candidate parameters running on paper beside the live engine, or null",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["params_version", "decisions", "fills", "inventory_btc", "equity_usdt"],
+          "properties": {
+            "params_version": { "type": "string", "minLength": 1 },
+            "decisions": { "type": "integer", "minimum": 0 },
+            "fills": { "type": "integer", "minimum": 0 },
+            "inventory_btc": { "type": "number" },
+            "equity_usdt": { "type": "number" }
+          }
+        }
+      ]
+    }
   }
 }

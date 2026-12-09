@@ -7,6 +7,7 @@
 //
 //   npm run execute -- --venue testnet --orders on     # engine link + market data + order execution
 //   npm run execute -- --venue mock --orders on        # the same against the in-process mock venue
+//        mock only: [--mock-maker-fee 0.001] [--mock-taker-fee 0.001] [--mock-step-ms 100] [--port 0]
 //
 // Orders are off unless --orders on (or ARES_ORDERS=on); mainnet orders also need
 // ALLOW_MAINNET_ORDERS=I_UNDERSTAND_REAL_MONEY. Market data and orders always come
@@ -232,7 +233,22 @@ async function execute(argv: string[]): Promise<void> {
   let restUrl: string;
   let wsUrl: string;
   if (venue === 'mock') {
-    mock = new MockVenue({ apiKey: 'mock-key', apiSecret: 'mock-secret', symbol, stepMs: 100, market: feed });
+    const fee = (name: string): number | undefined => {
+      const v = argValue(argv, name);
+      if (v === undefined) return undefined;
+      const x = Number(v);
+      if (!Number.isFinite(x) || x < 0 || x > 0.01) throw new Error(`--${name} must be a fee rate in [0, 0.01]`);
+      return x;
+    };
+    mock = new MockVenue({
+      apiKey: 'mock-key',
+      apiSecret: 'mock-secret',
+      symbol,
+      stepMs: Number(argValue(argv, 'mock-step-ms') ?? 100),
+      makerFee: fee('mock-maker-fee'),
+      takerFee: fee('mock-taker-fee'),
+      market: feed,
+    });
     ({ restUrl, wsUrl } = await mock.start());
   } else {
     restUrl = VENUES[venue as LiveVenue].rest;

@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "ares/config.hpp"
 #include "ares/features.hpp"
@@ -24,6 +25,7 @@
 #include "ares/portfolio.hpp"
 #include "ares/quoting.hpp"
 #include "ares/risk.hpp"
+#include "ares/unwind.hpp"
 
 namespace ares {
 
@@ -48,6 +50,10 @@ enum DecisionReason : int {
     kReasonNoQuote = 6,  // formula declined both sides (fee floor, caps, limits): see quote_flags
 };
 
+// Why the decision carries a market order (Decision::market_side != 0).
+// Kill switch: flatten; health red: pull and flatten (README section 15); cap breach: sell the excess.
+enum MarketCause : int { kMarketNone = 0, kMarketKill = 1, kMarketCapBreach = 2, kMarketHealthRed = 3 };
+
 enum KillReason : int { kKillNone = 0, kKillManual = 1, kKillRisk = 2, kKillHealth = 3 };
 
 struct Decision {
@@ -60,6 +66,7 @@ struct Decision {
     int market_side = 0;  // +1 buy, -1 sell, 0 none: the kill switch's flattening order
     int reason = kReasonNoParams;
     int quote_flags = 0;  // QuoteReason bits from the formula
+    int market_cause = kMarketNone;
 };
 
 struct PortfolioView {
@@ -82,7 +89,8 @@ public:
         : cfg_(std::move(cfg)),
           features_(cfg_.features),
           portfolio_(cfg_.start_cash_usdt),
-          risk_(RiskLimits{}, cfg_.start_cash_usdt) {
+          risk_(RiskLimits{}, cfg_.start_cash_usdt),
+          unwind_(cfg_.unwind) {
         book_.set_max_levels(std::max({kBookMaxLevels, cfg_.features.levels, cfg_.features.imbalance_levels}));
     }
 
@@ -237,16 +245,24 @@ public:
         if (rs == RiskState::Killed) {
             if (kill_reason_ == kKillNone) kill_reason_ = health_ >= kHealthStop ? kKillHealth : kKillRisk;
             out.reason = kReasonKilled;
-            // Kill switch: cancel everything and flatten with one market order.
+            // Kill switch: cancel everything and flatten, in one order if it fits the
+            // opposite touch, else along the Almgren–Chriss schedule (ares/unwind.hpp).
             const FlattenOrder fl = risk_.flatten_order(portfolio_.inventory(), cfg_.lot_btc);
-            if (fl.send) {
-                out.market_side = fl.side == Side::Buy ? 1 : -1;
-                out.market_qty_btc = fl.qty_btc;
+            if (!fl.send) {
+                unwind_.stop();
+                return kOk;
             }
+            unwind(now, kMarketKill, 0.0, f, out);
             return kOk;
         }
         if (rs == RiskState::Pulled) {
-            out.reason = risk_.pull_cause() == PullCause::HealthRed ? kReasonHealthRed : kReasonPulled;
+            const bool red = risk_.pull_cause() == PullCause::HealthRed;
+            out.reason = red ? kReasonHealthRed : kReasonPulled;
+            // Health red: no model output is trusted, so the inventory is unwound too.
+            if (red && std::fabs(portfolio_.inventory()) >= cfg_.lot_btc * (1.0 - 1e-9))
+                unwind(now, kMarketHealthRed, 0.0, f, out);
+            else
+                unwind_.stop();
             return kOk;
         }
 
@@ -285,6 +301,12 @@ public:
         const Quotes q = compute_quotes(m, reg, qc);
         out.quote_flags = q.reason;
         const double inv = portfolio_.inventory();
+        // Inventory above the cap (a reload lowered q_max, or fills overshot it): unwind
+        // the excess along the same schedule while quoting carries on.
+        if (std::fabs(inv) > p.q_max_btc + 0.5 * cfg_.lot_btc)
+            unwind(now, kMarketCapBreach, p.q_max_btc, f, out);
+        else
+            unwind_.stop();
         if (q.bid_on && risk_.check_limits(Side::Buy, q.bid, q.bid_size, inv) == Verdict::Approve) {
             out.bid_px_usdt = q.bid;
             out.bid_qty_btc = q.bid_size;
@@ -336,6 +358,7 @@ public:
         if (health_ >= kHealthStop) health_ = kHealthRed;  // a human resumed; quoting waits for health to recover
     }
 
+    const Unwinder& unwinder() const { return unwind_; }
     double hawkes_intensity(std::size_t type) const { return hawkes_.intensity(type); }
     int n_states() const { return n_states_; }
     const double* regime() const { return pi_; }
@@ -347,11 +370,52 @@ public:
     const OrderBook& book() const { return book_; }
 
 private:
+    // Price volatility for the schedule: the live estimate or the most volatile
+    // regime's, whichever is larger (the conservative choice unwinds faster).
+    void start_unwind(double now, double floor_btc, double sigma_live, bool ready) {
+        const Params& p = *params_;
+        double sig_bps = 0.0;
+        for (int i = 0; i < p.n_states; ++i) sig_bps = std::fmax(sig_bps, p.sigma_bps[static_cast<std::size_t>(i)]);
+        const double sigma = std::fmax(ready ? sigma_live : 0.0, sig_bps * mark_usdt_ * 1e-4);
+        const double abs_q = std::fabs(portfolio_.inventory());
+        const Level touch = portfolio_.inventory() > 0.0 ? book_.best_bid() : book_.best_ask();
+        unwind_.start(now, abs_q, floor_btc, sigma, abs_q - floor_btc <= touch.qty);
+    }
+
+    // Continue the unwind for this cause, or start one (a new cause or floor restarts the schedule).
+    void unwind(double now, int cause, double floor_btc, const Features& f, Decision& out) {
+        if (!unwind_.active() || unwind_cause_ != cause || unwind_.floor_btc() != floor_btc) {
+            start_unwind(now, floor_btc, f.sigma, f.ready);
+            unwind_cause_ = cause;
+        }
+        unwind_slice(now, cause, out);
+    }
+
+    void unwind_slice(double now, int cause, Decision& out) {
+        const double q = portfolio_.inventory();
+        const std::size_t n = static_cast<std::size_t>(cfg_.unwind.depth_levels);
+        double depth = 0.0;
+        if (q > 0.0)
+            book_.bids(n, levels_);
+        else
+            book_.asks(n, levels_);
+        for (const Level& l : levels_) depth += l.qty;
+        const double qty = unwind_.slice(now, std::fabs(q), depth, cfg_.lot_btc);
+        if (qty > 0.0) {
+            out.market_side = q > 0.0 ? -1 : 1;
+            out.market_qty_btc = qty;
+            out.market_cause = cause;
+        }
+    }
+
     EngineConfig cfg_;
     OrderBook book_;
     FeatureEngine features_;
     Portfolio portfolio_;
     RiskManager risk_;
+    Unwinder unwind_;
+    int unwind_cause_ = kMarketNone;
+    std::vector<Level> levels_;
     Hawkes4 hawkes_;
     std::optional<Params> params_;
     int n_states_ = 3;

@@ -20,7 +20,29 @@
     "imbalance_levels": 5
   },
   "risk": { "max_orders_per_min": 20, "stale_s": 5, "regime_fallback_s": 1 },
-  "health": { "amber_spread_mult": 1.5, "amber_size_mult": 0.5 },
+  "health": {
+    "amber_spread_mult": 1.5,
+    "amber_size_mult": 0.5,
+    "cusum_k_sd": 0.5,
+    "cusum_h_sd": 40,
+    "cusum_clip_sd": 5,
+    "pit_window": 6000,
+    "pit_every": 600,
+    "w1_window": 6000,
+    "w1_every": 600,
+    "w1_quantile": 0.999,
+    "w1_persist": 3,
+    "threshold_draws": 1000,
+    "reference_steps": 400000,
+    "reference_seed": 20260101
+  },
+  "unwind": {
+    "horizon_s": 30,
+    "risk_aversion_per_usdt": 0.001,
+    "impact_eta": 10,
+    "max_touch_participation": 0.5,
+    "depth_levels": 5
+  },
   "live": { "require_validation": true, "dsr_min": 0.95, "pbo_max": 0.2 },
   "recorder": {
     "flush_s": 60,

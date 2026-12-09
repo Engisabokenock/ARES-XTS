@@ -116,6 +116,7 @@ export class QuoteExecutor {
     } catch (e) {
       if (e instanceof BinanceError) {
         t.reject(clientId, e.msg);
+        this.placedEpoch.delete(clientId); // never rested: nothing to cancel later (and no leak)
         return;
       }
       if (e instanceof UnknownOutcome) {

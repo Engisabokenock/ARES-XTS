@@ -69,6 +69,12 @@ export interface MatchingOptions {
   onEvent?: (ev: Record<string, unknown>) => void; // execution reports and account updates
 }
 
+// Order and trade history kept for lookups (GET /api/v3/order, myTrades). Bounded, so a
+// days-long soak measures the gateway's memory, not the mock exchange's archive; the
+// gateway only ever looks up recent orders.
+export const HISTORY_ORDERS = 20_000;
+export const HISTORY_TRADES = 20_000;
+
 const fmtQty = (u: number): string => (u / QTY_UNIT).toFixed(8);
 const fmtPx = (t: number): string => (t * TICK).toFixed(8);
 const parseUnits = (s: string): number => Math.round(Number(s) * QTY_UNIT);
@@ -200,7 +206,7 @@ export class MatchingEngine {
       locked: lockUnits,
     };
     this.orders.set(x.orderId, x);
-    this.all.set(x.orderId, x);
+    this.remember(x);
     this.byClient.set(cid, x.orderId);
     this.stats.placed += 1;
     this.report(x, 'NEW');
@@ -422,6 +428,16 @@ export class MatchingEngine {
     }
   }
 
+  // Keeps an order for lookups; the oldest closed orders go once the history is full.
+  private remember(x: MockOrder): void {
+    this.all.set(x.orderId, x);
+    if (this.all.size <= HISTORY_ORDERS) return;
+    for (const [id, o] of this.all) {
+      if (this.all.size <= HISTORY_ORDERS * 0.9) break;
+      if (!this.orders.has(id) && o !== x) this.all.delete(id);
+    }
+  }
+
   private record(
     x: MockOrder,
     units: number,
@@ -444,6 +460,8 @@ export class MatchingEngine {
       isBuyer: buyer,
       isMaker: maker,
     });
+    if (this.trades.length > HISTORY_TRADES)
+      this.trades.splice(0, this.trades.length - Math.floor(HISTORY_TRADES * 0.9));
     this.stats.fills += 1;
     if (maker) this.stats.makerFills += 1;
     else this.stats.takerFills += 1;
@@ -482,7 +500,7 @@ export class MatchingEngine {
     const enough =
       side === 'BUY' ? (this.free.get(this.o.quote) ?? 0) >= Math.ceil(need) : (this.free.get(this.o.base) ?? 0) >= qty;
     if (!enough) throw new VenueError(400, -2010, 'Account has insufficient balance for requested action.');
-    this.all.set(x.orderId, x);
+    this.remember(x);
     this.report(x, 'NEW');
     const fills: NonNullable<OrderResponse['fills']> = [];
     rest = qty;

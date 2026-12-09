@@ -1,0 +1,46 @@
+"""Soak test (M7): the memory verdict, the memory probe, and a short soak of the full stack.
+
+The exit gate is `python -m ares.live.soak --hours 48` (flat memory, no missed heartbeat);
+the slow test here runs the same code for a few minutes with the mock market ten times
+faster than real time, drills included.
+"""
+
+import os
+import shutil
+
+import numpy as np
+import pytest
+
+from ares.live.soak import TSX, memory_verdict, rss_bytes, run_soak
+
+
+def test_memory_probe_reads_this_process():
+    assert rss_bytes(os.getpid()) > 10 * 2**20
+
+
+def test_memory_verdict():
+    t = np.arange(0.0, 3600.0 * 48, 60.0)
+    flat = 100.0 + 0.3 * np.sin(t / 500.0)
+    assert memory_verdict(t, flat, 3600.0 * 4.8, 1.0, 16.0)["ok"]
+    leak = 100.0 + t / 3600.0 * 2.0  # 2 MB an hour
+    v = memory_verdict(t, leak, 3600.0 * 4.8, 1.0, 16.0)
+    assert not v["ok"] and v["slope_mb_per_h"] == pytest.approx(2.0, rel=1e-6)
+    warm = np.where(t < 3600.0, 50.0 + t / 3600.0 * 50.0, 100.0)  # grows while warming up, then flat
+    assert memory_verdict(t, warm, 3600.0 * 4.8, 1.0, 16.0)["ok"]
+    step = flat + np.where(t > 3600.0 * 30, 20.0, 0.0)  # a 20 MB jump late in the run
+    assert not memory_verdict(t, step, 3600.0 * 4.8, 1.0, 16.0)["ok"]
+    assert not memory_verdict(t[:2], flat[:2], 0.0, 1.0, 16.0)["ok"]
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(shutil.which("node") is None or not TSX.exists(), reason="node or gateway dependencies missing")
+def test_short_soak_keeps_memory_flat_and_misses_no_heartbeat(tmp_path):
+    rep = run_soak(
+        180.0, sample_s=5.0, mock_step_ms=10, kill_every_s=45.0, health_every_s=80.0, warmup_frac=0.5, log_dir=tmp_path
+    )
+    assert not rep.errors, rep.errors
+    assert rep.heartbeats["ok"], rep.heartbeats
+    assert rep.memory["engine"]["ok"], rep.memory
+    assert rep.memory["gateway"]["ok"], rep.memory
+    assert rep.drills["kills"] >= 3 and rep.drills["health_alarms"] >= 2
+    assert rep.samples[-1].fills > 0 and rep.passed

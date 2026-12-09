@@ -63,6 +63,14 @@ test('the contract fixture passes the structural check; broken bodies do not', (
   assert.notEqual(checkState({ ...STATE, regime: { pi: [0.2, 0.2, 0.2, 0.2, 0.2], entropy: 1 } }), null);
   assert.notEqual(checkState({ ...STATE, regime: { pi: [0.5, 0.5], labels: ['calm'], entropy: 1 } }), null);
   assert.notEqual(checkState({ ...STATE, v: 1 }), null);
+  assert.notEqual(checkState({ ...STATE, v: 2 }), null);
+  // v3 fields.
+  assert.notEqual(checkState({ ...STATE, alarms: { hmm_cusum: 'yes' } }), null);
+  assert.notEqual(checkState({ ...STATE, reds_today: -1 }), null);
+  assert.notEqual(checkState({ ...STATE, orders: [{ side: 'HOLD', price_usdt: 1, remaining_btc: 1 }] }), null);
+  assert.notEqual(checkState({ ...STATE, counters: { decisions: 1 } }), null);
+  assert.notEqual(checkState({ ...STATE, shadow: { params_version: 'x' } }), null);
+  assert.equal(checkState({ ...STATE, shadow: null, orders: [], alarms: {} }), null);
   // Any regime count a parameter file may carry (2 to 4) is accepted.
   assert.equal(checkState({ ...STATE, regime: { pi: [0.9, 0.1], labels: ['calm', 'violent'], entropy: 0.47 } }), null);
   assert.equal(checkState({ ...STATE, regime: { pi: [0.7, 0.1, 0.1, 0.1], entropy: 0.68 } }), null);

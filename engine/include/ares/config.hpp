@@ -13,6 +13,7 @@
 
 #include "ares/features.hpp"
 #include "ares/json.hpp"
+#include "ares/unwind.hpp"
 
 namespace ares {
 
@@ -40,6 +41,7 @@ struct EngineConfig {
     double regime_fallback_s = 0.0;
     double amber_spread_mult = 0.0;
     double amber_size_mult = 0.0;
+    UnwindConfig unwind;
     bool require_validation = true;
     double dsr_min = 0.0;
     double pbo_max = 0.0;
@@ -153,6 +155,12 @@ inline EngineConfig parse_config(const json::Value& root) {
     const auto& h = *section(root, "", "health");
     c.amber_spread_mult = num(h, "health", "amber_spread_mult", 1, kInf);
     c.amber_size_mult = num(h, "health", "amber_size_mult", 0, 1);
+    const auto& u = *section(root, "", "unwind");
+    c.unwind.horizon_s = num(u, "unwind", "horizon_s", 0, 3600);
+    c.unwind.risk_aversion_per_usdt = num(u, "unwind", "risk_aversion_per_usdt", 0, kInf);
+    c.unwind.impact_eta = num(u, "unwind", "impact_eta", 0, kInf, true);
+    c.unwind.max_touch_participation = num(u, "unwind", "max_touch_participation", 0, 1, true);
+    c.unwind.depth_levels = integer(u, "unwind", "depth_levels", 1, 1000);
     const auto& l = *section(root, "", "live");
     c.require_validation = boolean(l, "live", "require_validation");
     c.dsr_min = num(l, "live", "dsr_min", 0, 1);

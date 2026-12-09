@@ -21,7 +21,7 @@ import numpy.typing as npt
 from ares.control.avellaneda import MarketInputs, QuoteConfig, Quotes, RegimeInputs
 from ares.core.paths import REPO_ROOT
 
-ABI_VERSION = 5
+ABI_VERSION = 6
 MAX_REGIMES = 4  # ARES_MAX_REGIMES
 
 OK = 0
@@ -44,6 +44,29 @@ ERR_INTERNAL = -7
     REASON_NO_QUOTE,
 ) = range(7)
 REASON_NAMES = ["quote", "no_params", "book_invalid", "pulled", "killed", "health_red", "no_quote"]
+# MarketCause: why a decision carries a market order.
+MARKET_NONE, MARKET_KILL, MARKET_CAP_BREACH, MARKET_HEALTH_RED = range(4)
+MARKET_CAUSE_NAMES = ["none", "kill", "cap_breach", "health_red"]
+# Order actions (AresAction.type) and exchange reports (AresReport.type).
+ACT_CANCEL, ACT_PLACE, ACT_MARKET = range(3)
+ACTION_NAMES = ["cancel", "place", "market"]
+REP_ACK, REP_REJECT, REP_FILL, REP_CANCELLED, REP_CANCEL_REJECT, REP_MARKET_DONE = range(6)
+REJECT_NONE, REJECT_POST_ONLY, REJECT_RATE_LIMIT, REJECT_NO_LIQUIDITY = range(4)
+# Risk states and health levels.
+RISK_STATE_NAMES = ["ok", "pulled", "killed"]
+HEALTH_GREEN, HEALTH_AMBER, HEALTH_RED, HEALTH_STOP = range(4)
+HEALTH_NAMES = ["green", "amber", "red", "stop"]
+# QuotePlanFlag bits (engine/include/ares/quote_manager.hpp).
+PLAN_FLAG_NAMES = {
+    1: "stale",
+    2: "cancel_all",
+    4: "post_only_clamp",
+    8: "fee_floor",
+    16: "min_size",
+    32: "exposure_cap",
+    64: "kept",
+    128: "awaiting_ack",
+}
 
 _DK = ctypes.c_double * MAX_REGIMES
 
@@ -59,6 +82,7 @@ class AresDecision(ctypes.Structure):
         ("market_side", ctypes.c_int32),
         ("reason", ctypes.c_int32),
         ("quote_flags", ctypes.c_int32),
+        ("market_cause", ctypes.c_int32),
     ]
 
 
@@ -116,12 +140,50 @@ class AresEquityPoint(ctypes.Structure):
     ]
 
 
+class AresDecisionRecord(ctypes.Structure):
+    _fields_ = [
+        ("ts_ns", ctypes.c_int64),
+        ("bid_px_usdt", ctypes.c_double),
+        ("bid_qty_btc", ctypes.c_double),
+        ("ask_px_usdt", ctypes.c_double),
+        ("ask_qty_btc", ctypes.c_double),
+        ("market_qty_btc", ctypes.c_double),
+        ("reason", ctypes.c_int32),
+        ("quote_flags", ctypes.c_int32),
+        ("plan_flags", ctypes.c_int32),
+        ("market_side", ctypes.c_int32),
+        ("market_cause", ctypes.c_int32),
+        ("cancel_all", ctypes.c_int32),
+        ("n_cancels", ctypes.c_int32),
+        ("n_places", ctypes.c_int32),
+        ("n_market", ctypes.c_int32),
+        ("n_risk_rejected", ctypes.c_int32),
+        ("risk_state", ctypes.c_int32),
+        ("reserved", ctypes.c_int32),
+    ]
+
+
+class AresAction(ctypes.Structure):
+    _fields_ = [
+        ("ts_ns", ctypes.c_int64),
+        ("order_id", ctypes.c_int64),
+        ("px_usdt", ctypes.c_double),
+        ("qty_btc", ctypes.c_double),
+        ("type", ctypes.c_int32),
+        ("side", ctypes.c_int32),
+    ]
+
+
 class AresSimBuffers(ctypes.Structure):
     _fields_ = [
         ("fills", ctypes.POINTER(AresFill)),
         ("fills_cap", ctypes.c_int64),
         ("equity", ctypes.POINTER(AresEquityPoint)),
         ("equity_cap", ctypes.c_int64),
+        ("decisions", ctypes.POINTER(AresDecisionRecord)),
+        ("decisions_cap", ctypes.c_int64),
+        ("actions", ctypes.POINTER(AresAction)),
+        ("actions_cap", ctypes.c_int64),
     ]
 
 
@@ -146,8 +208,36 @@ class AresSimResult(ctypes.Structure):
         ("n_events", ctypes.c_int64),
         ("n_fills_written", ctypes.c_int64),
         ("n_equity_written", ctypes.c_int64),
+        ("n_actions", ctypes.c_int64),
+        ("n_decisions_written", ctypes.c_int64),
+        ("n_actions_written", ctypes.c_int64),
         ("killed", ctypes.c_int32),
         ("status", ctypes.c_int32),
+    ]
+
+
+class AresReport(ctypes.Structure):
+    _fields_ = [
+        ("t_s", ctypes.c_double),
+        ("order_id", ctypes.c_int64),
+        ("px_usdt", ctypes.c_double),
+        ("qty_btc", ctypes.c_double),
+        ("fee_usdt", ctypes.c_double),
+        ("type", ctypes.c_int32),
+        ("side", ctypes.c_int32),
+        ("reject", ctypes.c_int32),
+        ("reserved", ctypes.c_int32),
+    ]
+
+
+class AresOrderView(ctypes.Structure):
+    _fields_ = [
+        ("order_id", ctypes.c_int64),
+        ("px_usdt", ctypes.c_double),
+        ("qty_btc", ctypes.c_double),
+        ("remaining_btc", ctypes.c_double),
+        ("side", ctypes.c_int32),
+        ("state", ctypes.c_int32),
     ]
 
 
@@ -159,6 +249,8 @@ EV_BOOK_LEVEL, EV_BOOK_CLEAR, EV_TRADE, EV_REGIME, EV_HEALTH = range(5)
 
 FILL_DTYPE = np.dtype(AresFill)
 EQUITY_DTYPE = np.dtype(AresEquityPoint)
+DECISION_DTYPE = np.dtype(AresDecisionRecord)
+ACTION_DTYPE = np.dtype(AresAction)
 
 
 class AresQuoteIn(ctypes.Structure):
@@ -217,6 +309,10 @@ STRUCTS: dict[int, type[ctypes.Structure]] = {
     6: AresFill,
     7: AresEquityPoint,
     8: AresSimBuffers,
+    9: AresDecisionRecord,
+    10: AresAction,
+    11: AresReport,
+    12: AresOrderView,
 }
 
 
@@ -286,6 +382,56 @@ def _declare(lib: ctypes.CDLL) -> None:
         "ares_fe_update": (c_int, [c_void_p, dp, dp, c_int, dp, dp, c_int, c_double, dp]),
         "ares_hmm_forward": (c_int, [c_int64, c_int, dp, dp, dp, dp, dp]),
         "ares_hmm_backward": (c_int, [c_int64, c_int, dp, dp, dp, dp]),
+        "ares_trader_new": (c_void_p, [c_char_p, c_double, c_int]),
+        "ares_trader_free": (None, [c_void_p]),
+        "ares_trader_load_params": (c_int, [c_void_p, c_char_p]),
+        "ares_trader_set_origin": (None, [c_void_p, c_int64]),
+        "ares_trader_on_depth": (c_int, [c_void_p, c_int64, c_int, dp, dp, c_int, dp, dp, c_int]),
+        "ares_trader_on_trade": (None, [c_void_p, c_int64, c_double, c_double, c_int]),
+        "ares_trader_set_regime": (None, [c_void_p, dp, c_int, c_double]),
+        "ares_trader_set_health": (None, [c_void_p, c_int]),
+        "ares_trader_report": (None, [c_void_p, c_int, c_int64, c_int, c_double, c_double, c_double]),
+        "ares_trader_step": (
+            c_int,
+            [
+                c_void_p,
+                c_int64,
+                ctypes.POINTER(AresDecisionRecord),
+                ctypes.POINTER(AresAction),
+                c_int,
+                ctypes.POINTER(c_int),
+            ],
+        ),
+        "ares_trader_portfolio": (None, [c_void_p, ctypes.POINTER(AresPortfolio)]),
+        "ares_trader_kill": (None, [c_void_p, c_int]),
+        "ares_trader_resume": (None, [c_void_p]),
+        "ares_trader_orders": (c_int, [c_void_p, ctypes.POINTER(AresOrderView), c_int]),
+        "ares_trader_book": (None, [c_void_p, dp]),
+        "ares_xsim_new": (c_void_p, [c_char_p, c_char_p]),
+        "ares_xsim_free": (None, [c_void_p]),
+        "ares_xsim_send_limit": (None, [c_void_p, c_double, c_int64, c_int, c_double, c_double]),
+        "ares_xsim_send_cancel": (None, [c_void_p, c_double, c_int64]),
+        "ares_xsim_send_market": (None, [c_void_p, c_double, c_int64, c_int, c_double]),
+        "ares_xsim_advance": (None, [c_void_p, c_double]),
+        "ares_xsim_on_depth": (
+            None,
+            [c_void_p, c_double, c_int, ctypes.POINTER(ctypes.c_int32), dp, dp, c_int],
+        ),
+        "ares_xsim_on_trade": (None, [c_void_p, c_double, c_int, c_double, c_double]),
+        "ares_xsim_deliver": (c_int, [c_void_p, c_double, ctypes.POINTER(AresReport), c_int]),
+        "ares_xsim_account": (None, [c_void_p, dp]),
+        "ares_book_tops": (
+            c_int64,
+            [ctypes.POINTER(AresEvents), ctypes.POINTER(c_int64), ctypes.POINTER(ctypes.c_int32), dp, c_int64],
+        ),
+        "ares_rf_new": (c_void_p, [c_int, c_int, dp, dp, dp, dp]),
+        "ares_rf_free": (None, [c_void_p]),
+        "ares_rf_reset": (None, [c_void_p, dp]),
+        "ares_rf_set_reference": (None, [c_void_p, dp]),
+        "ares_rf_step": (c_int, [c_void_p, c_double, c_double, dp, dp]),
+        "ares_rf_run": (c_int64, [c_void_p, c_int64, dp, dp, dp]),
+        "ares_ac_kappa": (c_double, [c_double] * 3),
+        "ares_ac_fraction": (c_double, [c_double] * 3),
     }
     for name, (res, args) in sig.items():
         fn = getattr(lib, name)
@@ -407,6 +553,40 @@ class Library:
 
     def trading_engine(self, config: dict[str, Any]) -> TradingEngine:
         return TradingEngine(self, config)
+
+    def trader(self, config: dict[str, Any], decision_interval_ms: float, flatten_on_kill: bool = True) -> Trader:
+        return Trader(self, config, decision_interval_ms, flatten_on_kill)
+
+    def exchange_sim(self, config: dict[str, Any], sim: dict[str, Any]) -> ExchangeSim:
+        return ExchangeSim(self, config, sim)
+
+    def book_tops(
+        self, events: EventArrays
+    ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.bool_], npt.NDArray[np.float64]]:
+        """Top of book after each depth message: (ts_ns, replace, (n, 4) bid px, bid qty, ask px, ask qty)."""
+        ev = _events_struct(events)
+        cap = max(1, int(np.count_nonzero(events.kind <= EV_BOOK_CLEAR)))
+        ts = np.zeros(cap, np.int64)
+        rep = np.zeros(cap, np.int32)
+        top = np.zeros((cap, 4))
+        n = int(
+            self.lib.ares_book_tops(
+                ctypes.byref(ev),
+                ts.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                rep.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                _ptr(top),
+                cap,
+            )
+        )
+        if n < 0:
+            raise EngineError(n, self.last_error())
+        return ts[:n], rep[:n].astype(bool), top[:n]
+
+    def ac_kappa(self, risk_aversion_per_usdt: float, sigma_usdt_per_sqrt_s: float, impact_eta: float) -> float:
+        return float(self.lib.ares_ac_kappa(risk_aversion_per_usdt, sigma_usdt_per_sqrt_s, impact_eta))
+
+    def ac_fraction(self, t_s: float, horizon_s: float, kappa: float) -> float:
+        return float(self.lib.ares_ac_fraction(t_s, horizon_s, kappa))
 
     # Regime HMM recursions (ares/hmm.hpp) ------------------------------------
 
@@ -606,11 +786,28 @@ class EventArrays:
 
 @dataclass
 class SimRun:
-    """One ares_sim_run: the summary (every AresSimResult field), the fills and the equity curve."""
+    """One ares_sim_run: the summary (every AresSimResult field), the fills and the equity curve.
+
+    With decisions=True also every decision record (DECISION_DTYPE) and the order actions
+    it sent (ACTION_DTYPE): what the live/backtest parity test compares.
+    """
 
     result: dict[str, float | int]
     fills: npt.NDArray[np.void]  # FILL_DTYPE records
     equity: npt.NDArray[np.void]  # EQUITY_DTYPE records
+    decisions: npt.NDArray[np.void] | None = None
+    actions: npt.NDArray[np.void] | None = None
+
+
+def _events_struct(events: EventArrays) -> AresEvents:
+    return AresEvents(
+        len(events),
+        events.ts_ns.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        events.kind.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        events.side.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        events.px.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        events.qty.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
 
 
 def sim_run(
@@ -621,6 +818,7 @@ def sim_run(
     sim: dict[str, Any],
     fills_cap: int | None = None,
     equity_cap: int | None = None,
+    decisions: bool = False,
 ) -> SimRun:
     """Whole backtest in one C++ call. Buffers grow and the run repeats if they were too small."""
     n = len(events)
@@ -637,21 +835,271 @@ def sim_run(
         events.qty.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
     )
     texts = [json.dumps(config).encode(), json.dumps(params).encode(), json.dumps(sim).encode()]
+    dcap = acap = max(1024, n // 4) if decisions else 0
     while True:
         fills = np.zeros(fcap, dtype=FILL_DTYPE)
         equity = np.zeros(max(1, equity_cap), dtype=EQUITY_DTYPE)
+        recs = np.zeros(max(1, dcap), dtype=DECISION_DTYPE)
+        acts = np.zeros(max(1, acap), dtype=ACTION_DTYPE)
         buf = AresSimBuffers(
             fills.ctypes.data_as(ctypes.POINTER(AresFill)),
             fcap,
             equity.ctypes.data_as(ctypes.POINTER(AresEquityPoint)),
             len(equity),
+            recs.ctypes.data_as(ctypes.POINTER(AresDecisionRecord)) if decisions else None,
+            dcap,
+            acts.ctypes.data_as(ctypes.POINTER(AresAction)) if decisions else None,
+            acap,
         )
         out = AresSimResult()
         st = int(library.lib.ares_sim_run(ctypes.byref(ev), *texts, ctypes.byref(buf), ctypes.byref(out)))
         if st != OK:
             raise EngineError(st, library.last_error())
+        grow = False
         if out.n_fills > out.n_fills_written and fills_cap is None:
-            fcap = int(out.n_fills)
+            fcap, grow = int(out.n_fills), True
+        if decisions and (out.n_decisions > out.n_decisions_written or out.n_actions > out.n_actions_written):
+            dcap, acap, grow = int(out.n_decisions) + 1, int(out.n_actions) + 1, True
+        if grow:
             continue
         result: dict[str, float | int] = {f[0]: getattr(out, f[0]) for f in AresSimResult._fields_}
-        return SimRun(result, fills[: out.n_fills_written].copy(), equity[: out.n_equity_written].copy())
+        return SimRun(
+            result,
+            fills[: out.n_fills_written].copy(),
+            equity[: out.n_equity_written].copy(),
+            recs[: out.n_decisions_written].copy() if decisions else None,
+            acts[: out.n_actions_written].copy() if decisions else None,
+        )
+
+
+# ---------------------------------------------------------------- live trader and simulated exchange
+
+
+@dataclass
+class StepResult:
+    """One decision: the record (as ares_sim_run writes it) and the actions to send."""
+
+    record: AresDecisionRecord
+    actions: list[AresAction]
+
+
+class Trader:
+    """The engine, quote manager and pre-trade check behind ares_trader_* (engine/include/ares/trader.hpp).
+
+    The same C++ object the backtest drives: a live decision is made by the backtest's code.
+    """
+
+    MAX_ACTIONS = 16
+
+    def __init__(self, library: Library, config: dict[str, Any], decision_interval_ms: float, flatten_on_kill: bool):
+        self._L = library
+        self._lib = library.lib
+        self._h: int | None = self._lib.ares_trader_new(
+            json.dumps(config).encode(), float(decision_interval_ms), int(flatten_on_kill)
+        )
+        if not self._h:
+            raise EngineError(ERR_SCHEMA, library.last_error())
+        self._rec = AresDecisionRecord()
+        self._acts = (AresAction * self.MAX_ACTIONS)()
+        self._n = ctypes.c_int(0)
+        self._book = (ctypes.c_double * 6)()
+        self._views = (AresOrderView * 64)()
+
+    def load_params(self, params: dict[str, Any] | str) -> None:
+        """Atomic hot reload: on any error the previous parameters stay in force."""
+        text = params if isinstance(params, str) else json.dumps(params)
+        st = int(self._lib.ares_trader_load_params(self._h, text.encode()))
+        if st != OK:
+            raise EngineError(st, self._L.last_error())
+
+    def set_origin(self, ts0_ns: int) -> None:
+        self._lib.ares_trader_set_origin(self._h, ts0_ns)
+
+    def on_depth(self, ts_ns: int, bp: Any, bq: Any, ap: Any, aq: Any, replace: bool = False) -> None:
+        """Contiguous float64 arrays of prices and quantities per side (qty 0 removes a level)."""
+        st = int(
+            self._lib.ares_trader_on_depth(
+                self._h, ts_ns, int(replace), _ptr(bp), _ptr(bq), len(bp), _ptr(ap), _ptr(aq), len(ap)
+            )
+        )
+        if st != OK:
+            raise EngineError(st, self._L.last_error())
+
+    def on_trade(self, ts_ns: int, px_usdt: float, qty_btc: float, aggressor: int) -> None:
+        self._lib.ares_trader_on_trade(self._h, ts_ns, px_usdt, qty_btc, aggressor)
+
+    def set_regime(self, pi: npt.NDArray[np.float64], entropy: float) -> None:
+        arr = np.ascontiguousarray(pi, dtype=np.float64)
+        self._lib.ares_trader_set_regime(self._h, _ptr(arr), len(arr), entropy)
+
+    def set_health(self, health: int) -> None:
+        self._lib.ares_trader_set_health(self._h, health)
+
+    def report(
+        self, type_: int, order_id: int, side: int, px_usdt: float = 0.0, qty_btc: float = 0.0, fee_usdt: float = 0.0
+    ) -> None:
+        self._lib.ares_trader_report(self._h, type_, order_id, side, px_usdt, qty_btc, fee_usdt)
+
+    def step(self, ts_ns: int) -> StepResult | None:
+        """One decision if the decision interval allows; None if skipped."""
+        st = int(
+            self._lib.ares_trader_step(
+                self._h, ts_ns, ctypes.byref(self._rec), self._acts, self.MAX_ACTIONS, ctypes.byref(self._n)
+            )
+        )
+        if st < 0:
+            raise EngineError(st, self._L.last_error())
+        if st == 0:
+            return None
+        rec = AresDecisionRecord.from_buffer_copy(self._rec)
+        return StepResult(rec, [AresAction.from_buffer_copy(self._acts[i]) for i in range(self._n.value)])
+
+    def portfolio(self) -> AresPortfolio:
+        p = AresPortfolio()
+        self._lib.ares_trader_portfolio(self._h, ctypes.byref(p))
+        return p
+
+    def kill(self, reason: int = 1) -> None:
+        self._lib.ares_trader_kill(self._h, reason)
+
+    def resume(self) -> None:
+        self._lib.ares_trader_resume(self._h)
+
+    def orders(self) -> list[AresOrderView]:
+        n = int(self._lib.ares_trader_orders(self._h, self._views, len(self._views)))
+        return [AresOrderView.from_buffer_copy(self._views[i]) for i in range(min(n, len(self._views)))]
+
+    def book(self) -> tuple[float, float, float, float, float, float]:
+        """(best bid, bid qty, best ask, ask qty, microprice, sigma USDT/sqrt(s)); 0 where empty."""
+        self._lib.ares_trader_book(self._h, self._book)
+        b = self._book
+        return (b[0], b[1], b[2], b[3], b[4], b[5])
+
+    def close(self) -> None:
+        if self._h:
+            self._lib.ares_trader_free(self._h)
+            self._h = None
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class ExchangeSim:
+    """The backtest's simulated exchange (ares_xsim_*): latency, queue position, post-only, fees."""
+
+    def __init__(self, library: Library, config: dict[str, Any], sim: dict[str, Any]):
+        self._L = library
+        self._lib = library.lib
+        self._h: int | None = self._lib.ares_xsim_new(json.dumps(config).encode(), json.dumps(sim).encode())
+        if not self._h:
+            raise EngineError(ERR_SCHEMA, library.last_error())
+        self._rep = (AresReport * 256)()
+        self._acct = (ctypes.c_double * 4)()
+
+    def send_limit(self, t_s: float, order_id: int, side: int, px: float, qty: float) -> None:
+        self._lib.ares_xsim_send_limit(self._h, t_s, order_id, side, px, qty)
+
+    def send_cancel(self, t_s: float, order_id: int) -> None:
+        self._lib.ares_xsim_send_cancel(self._h, t_s, order_id)
+
+    def send_market(self, t_s: float, order_id: int, side: int, qty: float) -> None:
+        self._lib.ares_xsim_send_market(self._h, t_s, order_id, side, qty)
+
+    def advance(self, t_s: float) -> None:
+        self._lib.ares_xsim_advance(self._h, t_s)
+
+    def on_depth(self, t_s: float, replace: bool, side: Any, px: Any, qty: Any) -> None:
+        """side: contiguous int32 array (0 bid, 1 ask); px, qty: contiguous float64 arrays."""
+        self._lib.ares_xsim_on_depth(
+            self._h,
+            t_s,
+            int(replace),
+            side.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            _ptr(px),
+            _ptr(qty),
+            len(px),
+        )
+
+    def on_trade(self, t_s: float, aggressor: int, px: float, qty: float) -> None:
+        self._lib.ares_xsim_on_trade(self._h, t_s, aggressor, px, qty)
+
+    def deliver(self, t_s: float) -> list[AresReport]:
+        """Every report due at or before t_s, in order."""
+        out: list[AresReport] = []
+        while True:
+            n = int(self._lib.ares_xsim_deliver(self._h, t_s, self._rep, len(self._rep)))
+            out.extend(AresReport.from_buffer_copy(self._rep[i]) for i in range(n))
+            if n < len(self._rep):
+                return out
+
+    def account(self) -> dict[str, float]:
+        self._lib.ares_xsim_account(self._h, self._acct)
+        a = self._acct
+        return {"inventory_btc": a[0], "cash_usdt": a[1], "mid_usdt": a[2], "resting_orders": a[3]}
+
+    def close(self) -> None:
+        if self._h:
+            self._lib.ares_xsim_free(self._h)
+            self._h = None
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class RegimeFilter:
+    """The C++ online regime filter (ares_rf_*): one causal step per grid interval.
+
+    Built from component arrays (K x C): mean and var of each jump-count component in bps,
+    and its log weight. The live loop steps it once per 100 ms; the backtest's event builder
+    runs whole stretches through the same C++ step, so both see identical probabilities.
+    """
+
+    def __init__(
+        self, library: Library, A: npt.ArrayLike, mean: npt.ArrayLike, logw: npt.ArrayLike, var: npt.ArrayLike
+    ):
+        self._L = library
+        self._lib = library.lib
+        a, m, w, v = _f64(A), _f64(mean), _f64(logw), _f64(var)
+        K, C = m.shape
+        if a.shape != (K, K) or w.shape != (K, C) or v.shape != (K, C):
+            raise ValueError("A must be K x K and mean, logw, var K x C")
+        self.K, self.C = K, C
+        self._h: int | None = self._lib.ares_rf_new(K, C, _ptr(a), _ptr(m), _ptr(w), _ptr(v))
+        if not self._h:
+            raise EngineError(ERR_VALIDATION, library.last_error())
+        self._pi = np.zeros(K)
+        self._stats = np.zeros(4)
+
+    def reset(self, pi: npt.ArrayLike) -> None:
+        arr = _f64(pi)
+        self._lib.ares_rf_reset(self._h, _ptr(arr))
+
+    def set_reference(self, expected_loss: npt.ArrayLike) -> None:
+        """Expected log-loss per state: the step then reports sum_j pred_j * expected_loss_j."""
+        arr = _f64(expected_loss)
+        if arr.shape != (self.K,):
+            raise ValueError(f"expected_loss needs {self.K} entries")
+        self._lib.ares_rf_set_reference(self._h, _ptr(arr))
+
+    def step(self, m0: float, m1: float) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]] | None:
+        """(posterior, stats = [x bps, log p(x | past), PIT, expected log-loss]), or None."""
+        if not self._lib.ares_rf_step(self._h, m0, m1, _ptr(self._pi), _ptr(self._stats)):
+            return None
+        return self._pi.copy(), self._stats.copy()
+
+    def run(self, m: npt.ArrayLike) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        """Steps over consecutive microprices m[0..n]: posteriors (k, K) and stats (k, 4), k <= n."""
+        mm = _f64(m)
+        n = max(0, len(mm) - 1)
+        pi = np.zeros((n, self.K))
+        st = np.zeros((n, 4))
+        k = int(self._lib.ares_rf_run(self._h, n, _ptr(mm), _ptr(pi), _ptr(st)))
+        return pi[:k], st[:k]
+
+    def close(self) -> None:
+        if self._h:
+            self._lib.ares_rf_free(self._h)
+            self._h = None
+
+    def __del__(self) -> None:
+        self.close()

@@ -101,3 +101,72 @@ def test_refuses_public_binding_and_weak_tokens():
         DashboardServer(dict, dict, print, print, TOKEN, host="0.0.0.0")
     with pytest.raises(ValueError, match="token"):
         DashboardServer(dict, dict, print, print, "short")
+
+
+def raw_get(url, path):
+    """GET a path exactly as given (urllib would not send '..' through untouched)."""
+    import http.client
+    from urllib.parse import urlsplit
+
+    u = urlsplit(url)
+    c = http.client.HTTPConnection(u.hostname, u.port, timeout=5)
+    try:
+        c.request("GET", path)
+        r = c.getresponse()
+        return r.status, r.getheader("Content-Type"), r.read()
+    finally:
+        c.close()
+
+
+def test_metrics_endpoint_serves_prometheus_text():
+    s = DashboardServer(
+        lambda: STATE,
+        lambda: PARAMS,
+        print,
+        print,
+        TOKEN,
+        metrics=lambda: "# TYPE ares_decisions_total counter\nares_decisions_total 3\n",
+    ).start()
+    try:
+        code, ctype, body = raw_get(s.url, "/metrics")
+        assert code == 200 and ctype.startswith("text/plain; version=0.0.4")
+        assert b"ares_decisions_total 3" in body
+    finally:
+        s.stop()
+
+
+def test_no_metrics_or_static_files_unless_configured(server):
+    assert raw_get(server.url, "/metrics")[0] == 404
+    assert raw_get(server.url, "/")[0] == 404
+
+
+def test_static_files_stay_inside_their_directory(tmp_path):
+    static = tmp_path / "dist"
+    (static / "ui").mkdir(parents=True)
+    (static / "index.html").write_text("<!doctype html><title>ares</title>")
+    (static / "ui" / "app.js").write_text("export {};")
+    (static / "notes.txt").write_text("not a served type")
+    (tmp_path / "secret.html").write_text("outside")
+    s = DashboardServer(lambda: STATE, lambda: PARAMS, print, print, TOKEN, static_dir=static).start()
+    try:
+        code, ctype, body = raw_get(s.url, "/")
+        assert (code, ctype) == (200, "text/html; charset=utf-8") and b"<title>ares</title>" in body
+        code, ctype, _ = raw_get(s.url, "/ui/app.js?v=1")
+        assert (code, ctype) == (200, "text/javascript; charset=utf-8")
+        assert raw_get(s.url, "/ui/../index.html")[0] == 200  # resolves inside: fine
+        for bad in (
+            "/../secret.html",
+            "/ui/../../secret.html",
+            "/" + (tmp_path / "secret.html").as_posix(),
+            "//" + (tmp_path / "secret.html").as_posix().lstrip("/"),
+            "/notes.txt",
+            "/ui",
+            "/missing.js",
+        ):
+            code, _, body = raw_get(s.url, bad)
+            assert code == 404 and b"outside" not in body, bad
+        # The API keeps its own routes; an unknown /api/ path is a 404, not a file lookup.
+        assert raw_get(s.url, "/api/state")[0] == 200
+        assert raw_get(s.url, "/api/index.html")[0] == 404
+    finally:
+        s.stop()

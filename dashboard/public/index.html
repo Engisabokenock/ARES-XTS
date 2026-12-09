@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ARES-XTS live</title>
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="ui/app.js"></script>
+  </head>
+  <body class="viz-root">
+    <header>
+      <h1><span id="symbol">-</span> market making</h1>
+      <span class="meta">params <b id="params">-</b></span>
+      <span class="meta" id="clock">-</span>
+      <span class="badge" id="link" data-state="down">connecting</span>
+      <span class="badge" id="risk" data-state="ok">-</span>
+      <div class="actions">
+        <label>token <input id="token" type="password" autocomplete="off" size="18" placeholder="bearer token" /></label>
+        <button id="kill" class="kill" type="button">Kill switch</button>
+        <button id="resume" type="button">Resume</button>
+        <span id="action-status" role="status"></span>
+      </div>
+    </header>
+    <nav class="spans" aria-label="time range">
+      <button type="button" data-span="5m" aria-pressed="false">5 min</button>
+      <button type="button" data-span="30m" aria-pressed="true">30 min</button>
+      <button type="button" data-span="2h" aria-pressed="false">2 h</button>
+    </nav>
+    <main>
+      <section class="card wide">
+        <h2>Price and our quotes</h2>
+        <p class="readout">microprice <b id="v-micro">-</b> · bid <b id="v-bid">-</b> · ask <b id="v-ask">-</b> · decision <b id="v-reason">-</b></p>
+        <div class="legend">
+          <span><i style="background: var(--neutral)"></i>Microprice</span>
+          <span><i style="background: var(--series-1)"></i>Our bid</span>
+          <span><i style="background: var(--series-2)"></i>Our ask</span>
+        </div>
+        <div class="plot tall" id="chart-price"></div>
+      </section>
+      <section class="card">
+        <h2>Inventory</h2>
+        <p class="readout"><b id="v-inv">-</b> <span id="v-qmax"></span></p>
+        <div class="plot" id="chart-inventory"></div>
+      </section>
+      <section class="card">
+        <h2>PnL after fees</h2>
+        <p class="readout"><b id="v-pnl">-</b> <span id="v-pnl-detail"></span></p>
+        <div class="plot" id="chart-pnl"></div>
+      </section>
+      <section class="card">
+        <h2>Regime probabilities</h2>
+        <p class="readout">stacked, calmest at the bottom</p>
+        <div class="plot" id="chart-regime"></div>
+      </section>
+      <section class="card">
+        <h2>Regime entropy</h2>
+        <p class="readout">now <b id="v-entropy">-</b> (0 certain, 1 uniform)</p>
+        <div class="plot" id="chart-entropy"></div>
+      </section>
+      <section class="card">
+        <h2>Model health</h2>
+        <ol class="ladder" id="ladder"></ol>
+        <ul class="alarms" id="alarms"></ul>
+        <p class="readout" id="reds"></p>
+      </section>
+      <section class="card">
+        <h2>Working quotes</h2>
+        <table>
+          <thead><tr><th>side</th><th>price USDT</th><th>remaining BTC</th></tr></thead>
+          <tbody id="orders"></tbody>
+        </table>
+        <p class="readout" id="no-orders">no quotes on the book</p>
+        <p class="readout" id="counters"></p>
+        <h2>Shadow (paper)</h2>
+        <p class="readout" id="shadow"></p>
+      </section>
+    </main>
+  </body>
+</html>

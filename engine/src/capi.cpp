@@ -9,6 +9,7 @@
 #include <exception>
 #include <new>
 #include <string>
+#include <vector>
 
 #include "ares/config.hpp"
 #include "ares/engine.hpp"
@@ -19,6 +20,8 @@
 #include "ares/params.hpp"
 #include "ares/quoting.hpp"
 #include "ares/simulator.hpp"
+#include "ares/trader.hpp"
+#include "ares/unwind.hpp"
 
 static_assert(ARES_MAX_REGIMES == ares::kMaxRegimes, "capi.h and quoting.hpp disagree on the regime count");
 
@@ -50,6 +53,76 @@ int guarded(F&& f) {
 }
 
 ares::Engine* engine(void* h) { return static_cast<ares::Engine*>(h); }
+ares::Trader* trader(void* h) { return static_cast<ares::Trader*>(h); }
+
+struct XSimHandle {
+    ares::ExchangeSim ex;
+    std::vector<ares::DepthLevel> levels;
+    XSimHandle(const ares::SimConfig& sc, const ares::EngineConfig& cfg)
+        : ex(sc, cfg.maker_fee_rate, cfg.taker_fee_rate, cfg.start_cash_usdt) {}
+};
+XSimHandle* xsim(void* h) { return static_cast<XSimHandle*>(h); }
+
+ares::Side side_of(int s) { return s > 0 ? ares::Side::Buy : ares::Side::Sell; }
+int side_int(ares::Side s) { return s == ares::Side::Buy ? 1 : -1; }
+
+void write_decision(const ares::Decision& d, AresDecision* out) {
+    out->bid_px_usdt = d.bid_px_usdt;
+    out->bid_qty_btc = d.bid_qty_btc;
+    out->ask_px_usdt = d.ask_px_usdt;
+    out->ask_qty_btc = d.ask_qty_btc;
+    out->market_qty_btc = d.market_qty_btc;
+    out->cancel_all = d.cancel_all;
+    out->market_side = d.market_side;
+    out->reason = d.reason;
+    out->quote_flags = d.quote_flags;
+    out->market_cause = d.market_cause;
+}
+
+void write_record(const ares::StepRecord& r, AresDecisionRecord* o) {
+    const ares::Decision& d = r.decision;
+    o->ts_ns = r.ts_ns;
+    o->bid_px_usdt = d.bid_px_usdt;
+    o->bid_qty_btc = d.bid_qty_btc;
+    o->ask_px_usdt = d.ask_px_usdt;
+    o->ask_qty_btc = d.ask_qty_btc;
+    o->market_qty_btc = d.market_qty_btc;
+    o->reason = d.reason;
+    o->quote_flags = d.quote_flags;
+    o->plan_flags = r.plan_flags;
+    o->market_side = d.market_side;
+    o->market_cause = d.market_cause;
+    o->cancel_all = d.cancel_all;
+    o->n_cancels = r.n_cancels;
+    o->n_places = r.n_places;
+    o->n_market = r.n_market;
+    o->n_risk_rejected = r.n_risk_rejected;
+    o->risk_state = r.risk_state;
+    o->reserved = 0;
+}
+
+void write_action(std::int64_t ts_ns, const ares::Action& a, AresAction* o) {
+    o->ts_ns = ts_ns;
+    o->order_id = a.order_id;
+    o->px_usdt = a.px_usdt;
+    o->qty_btc = a.qty_btc;
+    o->type = a.type;
+    o->side = a.type == ares::kActCancel ? 0 : side_int(a.side);
+}
+
+void write_portfolio(const ares::PortfolioView& v, AresPortfolio* out) {
+    out->inventory_btc = v.inventory_btc;
+    out->cash_usdt = v.cash_usdt;
+    out->avg_entry_usdt = v.avg_entry_usdt;
+    out->realized_pnl_usdt = v.realized_pnl_usdt;
+    out->unrealized_pnl_usdt = v.unrealized_pnl_usdt;
+    out->fees_usdt = v.fees_usdt;
+    out->equity_usdt = v.equity_usdt;
+    out->peak_equity_usdt = v.peak_equity_usdt;
+    out->drawdown = v.drawdown;
+    out->risk_state = v.risk_state;
+    out->kill_reason = v.kill_reason;
+}
 
 struct FeatureHandle {
     ares::OrderBook book;
@@ -88,12 +161,13 @@ int ares_last_error(char* buf, int len) {
 int ares_struct_layout(int which, int64_t* out, int n) {
     switch (which) {
         case ARES_STRUCT_DECISION:
-            return write_layout<AresDecision>(out, n,
-                                              {ARES_OFF(AresDecision, bid_px_usdt), ARES_OFF(AresDecision, bid_qty_btc),
-                                               ARES_OFF(AresDecision, ask_px_usdt), ARES_OFF(AresDecision, ask_qty_btc),
-                                               ARES_OFF(AresDecision, market_qty_btc),
-                                               ARES_OFF(AresDecision, cancel_all), ARES_OFF(AresDecision, market_side),
-                                               ARES_OFF(AresDecision, reason), ARES_OFF(AresDecision, quote_flags)});
+            return write_layout<AresDecision>(
+                out, n,
+                {ARES_OFF(AresDecision, bid_px_usdt), ARES_OFF(AresDecision, bid_qty_btc),
+                 ARES_OFF(AresDecision, ask_px_usdt), ARES_OFF(AresDecision, ask_qty_btc),
+                 ARES_OFF(AresDecision, market_qty_btc), ARES_OFF(AresDecision, cancel_all),
+                 ARES_OFF(AresDecision, market_side), ARES_OFF(AresDecision, reason),
+                 ARES_OFF(AresDecision, quote_flags), ARES_OFF(AresDecision, market_cause)});
         case ARES_STRUCT_PORTFOLIO:
             return write_layout<AresPortfolio>(
                 out, n,
@@ -129,6 +203,9 @@ int ares_struct_layout(int which, int64_t* out, int n) {
                                                 ARES_OFF(AresSimResult, n_events),
                                                 ARES_OFF(AresSimResult, n_fills_written),
                                                 ARES_OFF(AresSimResult, n_equity_written),
+                                                ARES_OFF(AresSimResult, n_actions),
+                                                ARES_OFF(AresSimResult, n_decisions_written),
+                                                ARES_OFF(AresSimResult, n_actions_written),
                                                 ARES_OFF(AresSimResult, killed),
                                                 ARES_OFF(AresSimResult, status)});
         case ARES_STRUCT_FILL:
@@ -148,7 +225,38 @@ int ares_struct_layout(int which, int64_t* out, int n) {
             return write_layout<AresSimBuffers>(
                 out, n,
                 {ARES_OFF(AresSimBuffers, fills), ARES_OFF(AresSimBuffers, fills_cap), ARES_OFF(AresSimBuffers, equity),
-                 ARES_OFF(AresSimBuffers, equity_cap)});
+                 ARES_OFF(AresSimBuffers, equity_cap), ARES_OFF(AresSimBuffers, decisions),
+                 ARES_OFF(AresSimBuffers, decisions_cap), ARES_OFF(AresSimBuffers, actions),
+                 ARES_OFF(AresSimBuffers, actions_cap)});
+        case ARES_STRUCT_DECISION_RECORD:
+            return write_layout<AresDecisionRecord>(
+                out, n,
+                {ARES_OFF(AresDecisionRecord, ts_ns), ARES_OFF(AresDecisionRecord, bid_px_usdt),
+                 ARES_OFF(AresDecisionRecord, bid_qty_btc), ARES_OFF(AresDecisionRecord, ask_px_usdt),
+                 ARES_OFF(AresDecisionRecord, ask_qty_btc), ARES_OFF(AresDecisionRecord, market_qty_btc),
+                 ARES_OFF(AresDecisionRecord, reason), ARES_OFF(AresDecisionRecord, quote_flags),
+                 ARES_OFF(AresDecisionRecord, plan_flags), ARES_OFF(AresDecisionRecord, market_side),
+                 ARES_OFF(AresDecisionRecord, market_cause), ARES_OFF(AresDecisionRecord, cancel_all),
+                 ARES_OFF(AresDecisionRecord, n_cancels), ARES_OFF(AresDecisionRecord, n_places),
+                 ARES_OFF(AresDecisionRecord, n_market), ARES_OFF(AresDecisionRecord, n_risk_rejected),
+                 ARES_OFF(AresDecisionRecord, risk_state), ARES_OFF(AresDecisionRecord, reserved)});
+        case ARES_STRUCT_ACTION:
+            return write_layout<AresAction>(
+                out, n,
+                {ARES_OFF(AresAction, ts_ns), ARES_OFF(AresAction, order_id), ARES_OFF(AresAction, px_usdt),
+                 ARES_OFF(AresAction, qty_btc), ARES_OFF(AresAction, type), ARES_OFF(AresAction, side)});
+        case ARES_STRUCT_REPORT:
+            return write_layout<AresReport>(
+                out, n,
+                {ARES_OFF(AresReport, t_s), ARES_OFF(AresReport, order_id), ARES_OFF(AresReport, px_usdt),
+                 ARES_OFF(AresReport, qty_btc), ARES_OFF(AresReport, fee_usdt), ARES_OFF(AresReport, type),
+                 ARES_OFF(AresReport, side), ARES_OFF(AresReport, reject), ARES_OFF(AresReport, reserved)});
+        case ARES_STRUCT_ORDER_VIEW:
+            return write_layout<AresOrderView>(
+                out, n,
+                {ARES_OFF(AresOrderView, order_id), ARES_OFF(AresOrderView, px_usdt), ARES_OFF(AresOrderView, qty_btc),
+                 ARES_OFF(AresOrderView, remaining_btc), ARES_OFF(AresOrderView, side),
+                 ARES_OFF(AresOrderView, state)});
         case ARES_STRUCT_QUOTE_IN:
             return write_layout<AresQuoteIn>(out, n,
                                              {ARES_OFF(AresQuoteIn, s),
@@ -262,15 +370,7 @@ int ares_decide(void* h, int64_t ts_ns, AresDecision* out) {
     return guarded([&] {
         ares::Decision d;
         const int st = engine(h)->decide(ts_ns, d);
-        out->bid_px_usdt = d.bid_px_usdt;
-        out->bid_qty_btc = d.bid_qty_btc;
-        out->ask_px_usdt = d.ask_px_usdt;
-        out->ask_qty_btc = d.ask_qty_btc;
-        out->market_qty_btc = d.market_qty_btc;
-        out->cancel_all = d.cancel_all;
-        out->market_side = d.market_side;
-        out->reason = d.reason;
-        out->quote_flags = d.quote_flags;
+        write_decision(d, out);
         return st;
     });
 }
@@ -286,18 +386,7 @@ void ares_on_fill(void* h, double qty_btc, double px_usdt, double fee_usdt) {
 void ares_portfolio(void* h, AresPortfolio* out) {
     if (h == nullptr || out == nullptr) return;
     guarded([&] {
-        const ares::PortfolioView v = engine(h)->portfolio();
-        out->inventory_btc = v.inventory_btc;
-        out->cash_usdt = v.cash_usdt;
-        out->avg_entry_usdt = v.avg_entry_usdt;
-        out->realized_pnl_usdt = v.realized_pnl_usdt;
-        out->unrealized_pnl_usdt = v.unrealized_pnl_usdt;
-        out->fees_usdt = v.fees_usdt;
-        out->equity_usdt = v.equity_usdt;
-        out->peak_equity_usdt = v.peak_equity_usdt;
-        out->drawdown = v.drawdown;
-        out->risk_state = v.risk_state;
-        out->kill_reason = v.kill_reason;
+        write_portfolio(engine(h)->portfolio(), out);
         return ARES_OK;
     });
 }
@@ -358,7 +447,20 @@ int ares_sim_run(const AresEvents* ev, const char* config_json, const char* para
                 o.mid_usdt = e.mid_usdt;
             };
         }
+        std::int64_t n_actions = 0;
+        sinks.decision = [&](const ares::StepRecord& r, const std::vector<ares::Action>& acts) {
+            n_actions += static_cast<std::int64_t>(acts.size());
+            if (buf == nullptr) return;
+            if (buf->decisions != nullptr && out->n_decisions_written < buf->decisions_cap)
+                write_record(r, &buf->decisions[out->n_decisions_written++]);
+            if (buf->actions != nullptr)
+                for (const ares::Action& a : acts) {
+                    if (out->n_actions_written >= buf->actions_cap) break;
+                    write_action(r.ts_ns, a, &buf->actions[out->n_actions_written++]);
+                }
+        };
         const ares::SimSummary s = ares::run_backtest(cols, cfg, params, sc, sinks);
+        out->n_actions = n_actions;
         out->pnl_usdt = s.pnl_usdt;
         out->fees_usdt = s.fees_usdt;
         out->max_drawdown = s.max_drawdown;
@@ -382,6 +484,266 @@ int ares_sim_run(const AresEvents* ev, const char* config_json, const char* para
     out->status = st;
     return st;
 }
+
+// ---------------------------------------------------------------- live trader
+
+void* ares_trader_new(const char* config_json, double decision_interval_ms, int flatten_on_kill) {
+    if (config_json == nullptr) {
+        fail(ARES_ERR_NULL, "config_json is NULL");
+        return nullptr;
+    }
+    if (!(decision_interval_ms >= 0.0) || !std::isfinite(decision_interval_ms)) {
+        fail(ARES_ERR_VALIDATION, "decision_interval_ms must be a finite number >= 0");
+        return nullptr;
+    }
+    void* out = nullptr;
+    const int st = guarded([&] {
+        const ares::EngineConfig cfg = ares::parse_config(ares::json::parse(config_json));
+        ares::TraderOptions o;
+        o.decision_interval_s = decision_interval_ms * 1e-3;
+        o.flatten_on_kill = flatten_on_kill != 0;
+        out = new ares::Trader(cfg, o);
+        return ARES_OK;
+    });
+    return st == ARES_OK ? out : nullptr;
+}
+
+void ares_trader_free(void* h) { delete trader(h); }
+
+int ares_trader_load_params(void* h, const char* params_json) {
+    if (h == nullptr || params_json == nullptr) return fail(ARES_ERR_NULL, "NULL argument");
+    return guarded([&] {
+        const ares::Params p = ares::parse_params(ares::json::parse(params_json));
+        std::string why;
+        const int st = trader(h)->load_params(p, &why);
+        return st == ARES_OK ? st : fail(st, why);
+    });
+}
+
+void ares_trader_set_origin(void* h, int64_t ts0_ns) {
+    if (h != nullptr) trader(h)->set_origin(ts0_ns);
+}
+
+int ares_trader_on_depth(void* h, int64_t ts_ns, int replace, const double* bid_px, const double* bid_qty, int n_bid,
+                         const double* ask_px, const double* ask_qty, int n_ask) {
+    if (h == nullptr || (n_bid > 0 && (bid_px == nullptr || bid_qty == nullptr)) ||
+        (n_ask > 0 && (ask_px == nullptr || ask_qty == nullptr)))
+        return fail(ARES_ERR_NULL, "NULL argument");
+    if (n_bid < 0 || n_ask < 0) return fail(ARES_ERR_VALIDATION, "negative level count");
+    return guarded([&] {
+        trader(h)->on_depth(ts_ns, replace != 0, bid_px, bid_qty, n_bid, ask_px, ask_qty, n_ask);
+        return ARES_OK;
+    });
+}
+
+void ares_trader_on_trade(void* h, int64_t ts_ns, double px_usdt, double qty_btc, int aggressor) {
+    if (h == nullptr) return;
+    guarded([&] {
+        trader(h)->on_trade(ts_ns, px_usdt, qty_btc, aggressor);
+        return ARES_OK;
+    });
+}
+
+void ares_trader_set_regime(void* h, const double* pi, int n, double entropy) {
+    if (h == nullptr) return;
+    guarded([&] {
+        trader(h)->set_regime(pi, n, entropy);
+        return ARES_OK;
+    });
+}
+
+void ares_trader_set_health(void* h, int health) {
+    if (h == nullptr) return;
+    guarded([&] {
+        trader(h)->set_health(health);
+        return ARES_OK;
+    });
+}
+
+void ares_trader_report(void* h, int type, int64_t order_id, int side, double px_usdt, double qty_btc,
+                        double fee_usdt) {
+    if (h == nullptr || type < 0 || type > 5) return;
+    guarded([&] {
+        ares::Report r;
+        r.type = static_cast<ares::ReportType>(type);
+        r.order_id = order_id;
+        r.side = side_of(side);
+        r.px_usdt = px_usdt;
+        r.qty_btc = qty_btc;
+        r.fee_usdt = fee_usdt;
+        ares::apply_report(*trader(h), r);
+        return ARES_OK;
+    });
+}
+
+int ares_trader_step(void* h, int64_t ts_ns, AresDecisionRecord* rec, AresAction* actions, int cap, int* n_actions) {
+    if (h == nullptr || rec == nullptr || n_actions == nullptr || (cap > 0 && actions == nullptr))
+        return fail(ARES_ERR_NULL, "NULL argument");
+    *n_actions = 0;
+    return guarded([&] {
+        thread_local ares::StepRecord r;
+        thread_local std::vector<ares::Action> acts;
+        if (!trader(h)->step(ts_ns, r, acts)) return 0;
+        write_record(r, rec);
+        if (static_cast<int>(acts.size()) > cap) return fail(ARES_ERR_VALIDATION, "action buffer too small");
+        for (const ares::Action& a : acts) write_action(ts_ns, a, &actions[(*n_actions)++]);
+        return 1;
+    });
+}
+
+void ares_trader_portfolio(void* h, AresPortfolio* out) {
+    if (h == nullptr || out == nullptr) return;
+    guarded([&] {
+        write_portfolio(trader(h)->engine().portfolio(), out);
+        return ARES_OK;
+    });
+}
+
+void ares_trader_kill(void* h, int reason) {
+    if (h == nullptr) return;
+    guarded([&] {
+        trader(h)->kill(reason);
+        return ARES_OK;
+    });
+}
+
+void ares_trader_resume(void* h) {
+    if (h == nullptr) return;
+    guarded([&] {
+        trader(h)->resume();
+        return ARES_OK;
+    });
+}
+
+int ares_trader_orders(void* h, AresOrderView* out, int cap) {
+    if (h == nullptr) return 0;
+    const auto& orders = trader(h)->quote_manager().orders();
+    int i = 0;
+    for (const auto& o : orders) {
+        if (out == nullptr || i >= cap) break;
+        AresOrderView& v = out[i++];
+        v.order_id = o.id;
+        v.px_usdt = o.px;
+        v.qty_btc = o.qty;
+        v.remaining_btc = o.remaining;
+        v.side = side_int(o.side);
+        v.state = static_cast<int32_t>(o.state);
+    }
+    return static_cast<int>(orders.size());
+}
+
+void ares_trader_book(void* h, double* out) {
+    if (h == nullptr || out == nullptr) return;
+    const ares::Engine& e = trader(h)->engine();
+    const ares::OrderBook& b = e.book();
+    const bool bid = b.bid_levels() > 0, ask = b.ask_levels() > 0;
+    out[0] = bid ? b.best_bid().price : 0.0;
+    out[1] = bid ? b.best_bid().qty : 0.0;
+    out[2] = ask ? b.best_ask().price : 0.0;
+    out[3] = ask ? b.best_ask().qty : 0.0;
+    out[4] = e.features().microprice;
+    out[5] = e.features().sigma;
+}
+
+// ---------------------------------------------------------------- simulated exchange
+
+void* ares_xsim_new(const char* config_json, const char* sim_json) {
+    if (config_json == nullptr || sim_json == nullptr) {
+        fail(ARES_ERR_NULL, "NULL argument");
+        return nullptr;
+    }
+    void* out = nullptr;
+    const int st = guarded([&] {
+        const ares::EngineConfig cfg = ares::parse_config(ares::json::parse(config_json));
+        const ares::SimConfig sc = ares::parse_sim_config(ares::json::parse(sim_json));
+        out = new XSimHandle(sc, cfg);
+        return ARES_OK;
+    });
+    return st == ARES_OK ? out : nullptr;
+}
+
+void ares_xsim_free(void* h) { delete xsim(h); }
+
+void ares_xsim_send_limit(void* h, double t_s, int64_t order_id, int side, double px_usdt, double qty_btc) {
+    if (h != nullptr) xsim(h)->ex.send_limit(t_s, order_id, side_of(side), px_usdt, qty_btc);
+}
+
+void ares_xsim_send_cancel(void* h, double t_s, int64_t order_id) {
+    if (h != nullptr) xsim(h)->ex.send_cancel(t_s, order_id);
+}
+
+void ares_xsim_send_market(void* h, double t_s, int64_t order_id, int side, double qty_btc) {
+    if (h != nullptr) xsim(h)->ex.send_market(t_s, order_id, side_of(side), qty_btc);
+}
+
+void ares_xsim_advance(void* h, double t_s) {
+    if (h == nullptr) return;
+    guarded([&] {
+        xsim(h)->ex.advance(t_s);
+        xsim(h)->ex.new_fills().clear();
+        return ARES_OK;
+    });
+}
+
+void ares_xsim_on_depth(void* h, double t_s, int replace, const int32_t* side, const double* px, const double* qty,
+                        int n) {
+    if (h == nullptr || n < 0 || (n > 0 && (side == nullptr || px == nullptr || qty == nullptr))) return;
+    guarded([&] {
+        XSimHandle* x = xsim(h);
+        x->levels.clear();
+        for (int i = 0; i < n; ++i) x->levels.push_back(ares::DepthLevel{side[i], px[i], qty[i]});
+        x->ex.on_depth(t_s, replace != 0, x->levels);
+        x->ex.refresh_mid();
+        x->ex.new_fills().clear();
+        return ARES_OK;
+    });
+}
+
+void ares_xsim_on_trade(void* h, double t_s, int aggressor, double px_usdt, double qty_btc) {
+    if (h == nullptr) return;
+    guarded([&] {
+        xsim(h)->ex.on_trade(t_s, aggressor, px_usdt, qty_btc);
+        xsim(h)->ex.new_fills().clear();
+        return ARES_OK;
+    });
+}
+
+int ares_xsim_deliver(void* h, double t_s, AresReport* out, int cap) {
+    if (h == nullptr || out == nullptr || cap <= 0) return 0;
+    int n = 0;
+    guarded([&] {
+        // deliver() drains every due report; stop at cap by delivering one at a time.
+        xsim(h)->ex.deliver_some(t_s, static_cast<std::size_t>(cap), [&](const ares::Report& r) {
+            AresReport& o = out[n++];
+            o.t_s = r.t_s;
+            o.order_id = r.order_id;
+            o.px_usdt = r.px_usdt;
+            o.qty_btc = r.qty_btc;
+            o.fee_usdt = r.fee_usdt;
+            o.type = static_cast<int32_t>(r.type);
+            o.side = side_int(r.side);
+            o.reject = static_cast<int32_t>(r.reject);
+            o.reserved = 0;
+        });
+        return ARES_OK;
+    });
+    return n;
+}
+
+void ares_xsim_account(void* h, double* out) {
+    if (h == nullptr || out == nullptr) return;
+    const ares::ExchangeSim& ex = xsim(h)->ex;
+    out[0] = ex.account().inventory();
+    out[1] = ex.account().cash();
+    out[2] = ex.mid();
+    out[3] = static_cast<double>(ex.resting_orders());
+}
+
+double ares_ac_kappa(double risk_aversion_per_usdt, double sigma_usdt_per_sqrt_s, double impact_eta) {
+    return ares::ac_kappa(risk_aversion_per_usdt, sigma_usdt_per_sqrt_s, impact_eta);
+}
+
+double ares_ac_fraction(double t_s, double horizon_s, double kappa) { return ares::ac_fraction(t_s, horizon_s, kappa); }
 
 double ares_reservation(double s_usdt, double q_btc, double gamma_per_usdt, double sigma_usdt_per_sqrt_s,
                         double tau_s) {
@@ -493,6 +855,100 @@ int ares_hmm_backward(int64_t T, int K, const double* A, const double* B, const 
         ares::hmm::backward(static_cast<std::size_t>(T), static_cast<std::size_t>(K), A, B, c, beta);
         return ARES_OK;
     });
+}
+
+int64_t ares_book_tops(const AresEvents* ev, int64_t* out_ts, int32_t* out_replace, double* out_top, int64_t cap) {
+    if (ev == nullptr || (ev->n > 0 && (ev->ts_ns == nullptr || ev->kind == nullptr || ev->side == nullptr ||
+                                        ev->px_usdt == nullptr || ev->qty_btc == nullptr)))
+        return fail(ARES_ERR_NULL, "NULL argument");
+    int64_t n_msg = 0;
+    const int st = guarded([&] {
+        ares::OrderBook book;
+        book.set_max_levels(ares::Engine::kBookMaxLevels);
+        int64_t i = 0;
+        while (i < ev->n) {
+            const int k = ev->kind[i];
+            if (k != ares::kEvBookLevel && k != ares::kEvBookClear) {
+                ++i;
+                continue;
+            }
+            const int64_t ts = ev->ts_ns[i];
+            bool replace = false;
+            int64_t j = i;
+            for (; j < ev->n && ev->ts_ns[j] == ts &&
+                   (ev->kind[j] == ares::kEvBookLevel || ev->kind[j] == ares::kEvBookClear);
+                 ++j)
+                if (ev->kind[j] == ares::kEvBookClear) replace = true;
+            if (replace) book.clear();
+            for (int64_t r = i; r < j; ++r) {
+                if (ev->kind[r] != ares::kEvBookLevel) continue;
+                if (ev->side[r] == 0)
+                    book.set_bid(ev->px_usdt[r], ev->qty_btc[r]);
+                else
+                    book.set_ask(ev->px_usdt[r], ev->qty_btc[r]);
+            }
+            if (n_msg < cap && out_ts != nullptr && out_replace != nullptr && out_top != nullptr) {
+                out_ts[n_msg] = ts;
+                out_replace[n_msg] = replace ? 1 : 0;
+                double* t = out_top + 4 * n_msg;
+                const bool b = book.bid_levels() > 0, a = book.ask_levels() > 0;
+                t[0] = b ? book.best_bid().price : 0.0;
+                t[1] = b ? book.best_bid().qty : 0.0;
+                t[2] = a ? book.best_ask().price : 0.0;
+                t[3] = a ? book.best_ask().qty : 0.0;
+            }
+            ++n_msg;
+            i = j;
+        }
+        return ARES_OK;
+    });
+    return st == ARES_OK ? n_msg : st;
+}
+
+void* ares_rf_new(int K, int C, const double* A, const double* mean, const double* logw, const double* var) {
+    if (K < 1 || K > ARES_MAX_REGIMES || C < 1 || A == nullptr || mean == nullptr || logw == nullptr ||
+        var == nullptr) {
+        fail(ARES_ERR_VALIDATION, "ares_rf_new: bad dimensions or NULL arrays");
+        return nullptr;
+    }
+    for (int i = 0; i < K * C; ++i)
+        if (!(var[i] > 0.0)) {
+            fail(ARES_ERR_VALIDATION, "ares_rf_new: every component variance must be positive");
+            return nullptr;
+        }
+    void* out = nullptr;
+    guarded([&] {
+        out = new ares::hmm::OnlineFilter(static_cast<std::size_t>(K), static_cast<std::size_t>(C), A, mean, logw, var);
+        return ARES_OK;
+    });
+    return out;
+}
+
+void ares_rf_free(void* h) { delete static_cast<ares::hmm::OnlineFilter*>(h); }
+
+void ares_rf_reset(void* h, const double* pi) {
+    if (h != nullptr && pi != nullptr) static_cast<ares::hmm::OnlineFilter*>(h)->reset(pi);
+}
+
+void ares_rf_set_reference(void* h, const double* expected_loss) {
+    if (h != nullptr && expected_loss != nullptr)
+        static_cast<ares::hmm::OnlineFilter*>(h)->set_expected_loss(expected_loss);
+}
+
+int ares_rf_step(void* h, double m0, double m1, double* out_pi, double* stats) {
+    if (h == nullptr || out_pi == nullptr || stats == nullptr) return 0;
+    return static_cast<ares::hmm::OnlineFilter*>(h)->step(m0, m1, out_pi, stats) ? 1 : 0;
+}
+
+int64_t ares_rf_run(void* h, int64_t n, const double* m, double* out_pi, double* stats) {
+    if (h == nullptr || m == nullptr || out_pi == nullptr || stats == nullptr || n < 0) return 0;
+    auto* f = static_cast<ares::hmm::OnlineFilter*>(h);
+    const std::size_t K = f->states();
+    int64_t t = 0;
+    for (; t < n; ++t)
+        if (!f->step(m[t], m[t + 1], out_pi + static_cast<std::size_t>(t) * K, stats + static_cast<std::size_t>(t) * 4))
+            break;
+    return t;
 }
 
 }  // extern "C"

@@ -2,10 +2,12 @@
 
     events  the day's book rows become depth messages (each row diffed against the
             previous one; a row that starts a continuous stretch is a snapshot),
-            trades keep their exchange time and aggressor, and the causal regime
-            filter runs on the 100 ms returns and sends its probabilities every
-            100 ms, as the live loop does. Within one millisecond the order is
-            trade, depth, regime (a depth event reflects the trades before it).
+            trades keep their exchange time and aggressor, and the regime vector
+            every 100 ms and the model-health level come from the causal regime
+            stream (live/regime_stream.py), the very code the live runner steps,
+            so the backtest's engine sees what the live engine would. Within one
+            millisecond the order is trade, depth, regime, health (a depth event
+            reflects the trades before it).
     run     ares_sim_run: the engine quotes through the quote manager into the
             simulated exchange (engine/include/ares/simulator.hpp) under
             config/base.json, the parameter file and config/sim.json.
@@ -34,9 +36,10 @@ from ares.core import engine as E
 from ares.core.config import load_config
 from ares.core.params import load_params, n_states
 from ares.core.paths import CONFIG_DIR, DATA_DIR, PARAMS_DIR
-from ares.data.observations import Segment, grid_returns, row_segments
+from ares.data.observations import Segment, row_segments
 from ares.data.store import load
 from ares.execution.markout import markout_table
+from ares.live import regime_stream as S
 from ares.models import regime as R
 
 MS = 1_000_000  # ns per ms
@@ -55,7 +58,7 @@ def load_sim_config(path: str | Path | None = None) -> dict[str, Any]:
 
 
 def offline_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
-    cfg = json.loads(json.dumps(config if config is not None else load_config()))
+    cfg: dict[str, Any] = json.loads(json.dumps(config if config is not None else load_config()))
     cfg["live"]["require_validation"] = False
     return cfg
 
@@ -164,28 +167,49 @@ def merge_events(*groups: tuple[np.ndarray, ...]) -> E.EventArrays:
 
 
 def hmm_from_params(doc: dict[str, Any]) -> R.JumpHMMParams:
-    h = doc["hmm"]
-    k = n_states(doc)
-    return R.JumpHMMParams(
-        mu=h["mu"],
-        sigma=h["sigma"],
-        lam=h["lam"],
-        mu_j=h["muJ"],
-        sigma_j=h["sigJ"],
-        A=h["A"],
-        pi0=h.get("pi0", [1.0 / k] * k),
-        dt=h["dt_s"],
-        jump_model=h.get("jump_model", "poisson"),
+    assert n_states(doc) == len(doc["hmm"]["sigma"])
+    return S.hmm_from_params(doc)
+
+
+def health_events(t_ms: np.ndarray, level: np.ndarray) -> tuple[np.ndarray, ...]:
+    n = len(t_ms)
+    return (
+        t_ms.astype(np.int64) * MS,
+        np.full(n, E.EV_HEALTH, np.int32),
+        level.astype(np.int32),
+        np.zeros(n),
+        np.zeros(n),
     )
 
 
-def day_events(day: dict[str, np.ndarray], params: dict[str, Any]) -> tuple[E.EventArrays, np.ndarray, np.ndarray]:
+def stream_for(
+    market: E.EventArrays, params: dict[str, Any], library: E.Library, config: dict[str, Any] | None = None
+) -> S.StreamRows:
+    """The regime stream's rows over a replayable market stream (book and trades, merged)."""
+    ts, rep, top = library.book_tops(market)
+    last_ms = int(market.ts_ns[-1] // MS) if len(market) else 0
+    dt_ms = int(round(float(params["hmm"]["dt_s"]) * 1000))
+    return S.stream_rows(ts // MS, rep, top, last_ms, params, library, config, dt_ms=dt_ms)
+
+
+def day_events(
+    day: dict[str, np.ndarray],
+    params: dict[str, Any],
+    library: E.Library | None = None,
+    config: dict[str, Any] | None = None,
+) -> tuple[E.EventArrays, np.ndarray, np.ndarray]:
     """The simulator's input for one day, plus the regime series (grid times, probabilities)."""
-    p = hmm_from_params(params)
-    segs = grid_returns(day, dt_ms=int(round(p.dt * 1000)), min_points=1)
-    t_ms, pi = regime_series(segs, p)
-    ev = merge_events(book_events(day), trade_events(day), regime_events(t_ms, pi))
-    return ev, t_ms, pi
+    lib = library if library is not None else E.Library()
+    market = merge_events(book_events(day), trade_events(day))
+    rows = stream_for(market, params, lib, config)
+    ev = merge_events(
+        _cols(market), regime_events(rows.t_ms, rows.pi), health_events(rows.health_t_ms, rows.health_level)
+    )
+    return ev, rows.t_ms, rows.pi
+
+
+def _cols(ev: E.EventArrays) -> tuple[np.ndarray, ...]:
+    return (ev.ts_ns, ev.kind, ev.side, ev.px, ev.qty)
 
 
 # ---------------------------------------------------------------- run and report
@@ -235,7 +259,7 @@ def backtest_arrays(
     cfg = offline_config(config)
     sc = sim if sim is not None else load_sim_config()
     t0 = time.perf_counter()
-    ev, _, _ = day_events(day, params)
+    ev, _, _ = day_events(day, params, lib, cfg)
     t1 = time.perf_counter()
     run = E.sim_run(lib, ev, cfg, params, sc)
     t2 = time.perf_counter()

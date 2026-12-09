@@ -51,6 +51,7 @@
 #include "ares/params.hpp"
 #include "ares/portfolio.hpp"
 #include "ares/quote_manager.hpp"
+#include "ares/trader.hpp"
 
 namespace ares {
 
@@ -139,15 +140,20 @@ public:
 
     // ---- strategy -> exchange (sent at t, effective after the latency)
     std::int64_t send_limit(double t, Side side, double px, double qty) {
-        const std::int64_t id = next_id_++;
+        return send_limit(t, next_id_, side, px, qty);
+    }
+    // With the strategy's own order id (the runner's Trader numbers its orders).
+    std::int64_t send_limit(double t, std::int64_t id, Side side, double px, double qty) {
+        next_id_ = std::max(next_id_, id + 1);
         push(Pending{t + cfg_.place_latency_s, seq_++, PendingKind::Limit, id, side, px, qty});
         return id;
     }
     void send_cancel(double t, std::int64_t id) {
         push(Pending{t + cfg_.cancel_latency_s, seq_++, PendingKind::Cancel, id, Side::Buy, 0.0, 0.0});
     }
-    std::int64_t send_market(double t, Side side, double qty) {
-        const std::int64_t id = next_id_++;
+    std::int64_t send_market(double t, Side side, double qty) { return send_market(t, next_id_, side, qty); }
+    std::int64_t send_market(double t, std::int64_t id, Side side, double qty) {
+        next_id_ = std::max(next_id_, id + 1);
         push(Pending{t + cfg_.place_latency_s, seq_++, PendingKind::Market, id, side, 0.0, qty});
         return id;
     }
@@ -234,6 +240,16 @@ public:
             const Report r = reports_.front();
             reports_.pop_front();
             f(r);
+        }
+    }
+    // At most max_n due reports (the rest stay queued for the next call).
+    template <class F>
+    void deliver_some(double t, std::size_t max_n, F&& f) {
+        while (max_n > 0 && !reports_.empty() && reports_.front().t_s <= t) {
+            const Report r = reports_.front();
+            reports_.pop_front();
+            f(r);
+            --max_n;
         }
     }
     std::vector<ExecFill>& new_fills() { return fills_; }
@@ -459,26 +475,52 @@ private:
 struct SimSinks {
     std::function<void(const ExecFill&)> fill;
     std::function<void(const EquityPoint&)> equity;
+    // Every decision made, with the orders it sent (the live/backtest parity record).
+    std::function<void(const StepRecord&, const std::vector<Action>&)> decision;
 };
+
+inline TraderOptions trader_options(const SimConfig& sc) {
+    TraderOptions o;
+    o.decision_interval_s = sc.decision_interval_s;
+    o.flatten_on_kill = sc.flatten_on_kill;
+    return o;
+}
+
+// The strategy's view of one exchange report, applied to the Trader (shared by the
+// backtest runner and the live loop's replay gateway tests).
+inline void apply_report(Trader& tr, const Report& r) {
+    switch (r.type) {
+        case ReportType::Ack:
+            tr.on_ack(r.order_id);
+            break;
+        case ReportType::Reject:
+            tr.on_reject(r.order_id);
+            break;
+        case ReportType::Fill:
+            tr.on_fill(r.order_id, r.side, r.px_usdt, r.qty_btc, r.fee_usdt);
+            break;
+        case ReportType::Cancelled:
+            tr.on_cancelled(r.order_id);
+            break;
+        case ReportType::CancelReject:
+            tr.on_cancel_reject(r.order_id);
+            break;
+        case ReportType::MarketDone:
+            tr.on_market_done();
+            break;
+    }
+}
 
 inline SimSummary run_backtest(const EventColumns& ev, const EngineConfig& cfg, const Params& params,
                                const SimConfig& sc, const SimSinks& sinks = {}) {
     if (ev.n < 0 || (ev.n > 0 && (!ev.ts_ns || !ev.kind || !ev.side || !ev.px || !ev.qty)))
         throw SimError(kErrNull, "events: NULL column");
-    Engine eng(cfg);
+    Trader tr(cfg, trader_options(sc));
     std::string why;
-    if (const int st = eng.load_params(params, &why); st != kOk) throw SimError(st, why);
+    if (const int st = tr.load_params(params, &why); st != kOk) throw SimError(st, why);
+    if (ev.n > 0) tr.set_origin(ev.ts_ns[0]);
 
     ExchangeSim ex(sc, cfg.maker_fee_rate, cfg.taker_fee_rate, cfg.start_cash_usdt);
-    QuoteManagerConfig qc;
-    qc.tick_usdt = cfg.tick_usdt;
-    qc.lot_btc = cfg.lot_btc;
-    qc.min_notional_usdt = cfg.min_notional_usdt;
-    qc.maker_fee_rate = cfg.maker_fee_rate;
-    qc.q_max_btc = params.q_max_btc;
-    qc.replace_tolerance_ticks = cfg.replace_tolerance_ticks;
-    qc.stale_s = cfg.stale_s;
-    QuoteManager qm(qc);
 
     SimSummary s;
     s.n_events = ev.n;
@@ -489,14 +531,11 @@ inline SimSummary run_backtest(const EventColumns& ev, const EngineConfig& cfg, 
     const auto abs_ns = [ts0](double t) { return ts0 + static_cast<std::int64_t>(std::llround(t * 1e9)); };
     const int K = params.n_states;
     double pi[kMaxRegimes] = {1.0, 0.0, 0.0, 0.0};
-    int health = kHealthGreen;
     std::vector<DepthLevel> levels;
     std::vector<double> bp, bq, ap, aq;
-    QuotePlan plan;
-    Decision d;
+    StepRecord rec;
+    std::vector<Action> actions;
     double peak = cfg.start_cash_usdt;
-    double last_decision = -std::numeric_limits<double>::infinity();
-    double last_depth_t = -std::numeric_limits<double>::infinity();
     double next_sample = std::numeric_limits<double>::quiet_NaN();
     std::int64_t prev_ts = std::numeric_limits<std::int64_t>::min();
 
@@ -533,29 +572,7 @@ inline SimSummary run_backtest(const EventColumns& ev, const EngineConfig& cfg, 
             next_sample += sc.equity_sample_s;
         }
     };
-    const auto on_report = [&](const Report& r) {
-        switch (r.type) {
-            case ReportType::Ack:
-                qm.on_ack(r.order_id);
-                break;
-            case ReportType::Reject:
-                qm.on_reject(r.order_id);
-                break;
-            case ReportType::Fill:
-                qm.on_fill(r.order_id, r.qty_btc);
-                eng.on_fill(r.side == Side::Buy ? r.qty_btc : -r.qty_btc, r.px_usdt, r.fee_usdt);
-                break;
-            case ReportType::Cancelled:
-                qm.on_cancelled(r.order_id);
-                break;
-            case ReportType::CancelReject:
-                qm.on_cancel_reject(r.order_id);
-                break;
-            case ReportType::MarketDone:
-                qm.on_market_done();
-                break;
-        }
-    };
+    const auto on_report = [&](const Report& r) { apply_report(tr, r); };
 
     std::int64_t i = 0;
     while (i < ev.n) {
@@ -592,16 +609,15 @@ inline SimSummary run_backtest(const EventColumns& ev, const EngineConfig& cfg, 
             }
             ex.on_depth(t, replace, levels);
             ex.refresh_mid();
-            eng.on_depth(ts, replace, bp.data(), bq.data(), static_cast<int>(bp.size()), ap.data(), aq.data(),
-                         static_cast<int>(ap.size()));
-            last_depth_t = t;
+            tr.on_depth(ts, replace, bp.data(), bq.data(), static_cast<int>(bp.size()), ap.data(), aq.data(),
+                        static_cast<int>(ap.size()));
             decide_now = true;
             i = j;
         } else if (kind == kEvTrade) {
             const int agg = ev.side[i];
             if (agg != 1 && agg != -1) throw SimError(kErrValidation, "events: trade side must be +1 or -1");
             ex.on_trade(t, agg, ev.px[i], ev.qty[i]);
-            eng.on_trade(ts, ev.px[i], ev.qty[i], agg);
+            tr.on_trade(ts, ev.px[i], ev.qty[i], agg);
             ++i;
         } else if (kind == kEvRegime) {
             double v[kMaxRegimes] = {0.0, 0.0, 0.0, 0.0};
@@ -615,14 +631,14 @@ inline SimSummary run_backtest(const EventColumns& ev, const EngineConfig& cfg, 
             }
             if (n != K) throw SimError(kErrValidation, "events: a regime vector needs " + std::to_string(K) + " rows");
             std::copy(v, v + K, pi);
-            eng.set_regime(pi, K, normalized_entropy(pi, K), health);
+            tr.set_regime(pi, K, normalized_entropy(pi, K));
             ex.set_regime_hint(static_cast<int>(std::max_element(pi, pi + K) - pi));
             decide_now = true;
             i = j;
         } else if (kind == kEvHealth) {
-            health = ev.side[i];
+            const int health = ev.side[i];
             if (health < kHealthGreen || health > kHealthStop) throw SimError(kErrValidation, "events: bad health");
-            eng.set_health(health);
+            tr.set_health(health);
             decide_now = true;
             ++i;
         } else {
@@ -631,32 +647,23 @@ inline SimSummary run_backtest(const EventColumns& ev, const EngineConfig& cfg, 
         }
         drain_fills();
 
-        if (decide_now && t - last_decision >= sc.decision_interval_s - 1e-12) {
-            last_decision = t;
-            eng.decide(ts, d);
+        if (decide_now && tr.step(ts, rec, actions)) {
             ++s.n_decisions;
-            if (d.reason == kReasonKilled) s.killed = true;
-            const Level bb = ex.book().best_bid(), ba = ex.book().best_ask();
-            const double q_known = eng.portfolio().inventory_btc;
-            qm.plan(d, t, last_depth_t, bb.price, ba.price, q_known, plan);
-            for (const std::int64_t id : plan.cancels) {
-                ex.send_cancel(t, id);
-                qm.on_cancel_sent(id);
-                ++s.n_cancels;
-            }
-            for (const PlaceRequest& r : plan.places) {
-                if (eng.risk().check_order(t, r.side, r.px, r.qty, q_known) == Verdict::Reject) {
-                    ++s.n_rate_limited;
-                    continue;
+            if (rec.decision.reason == kReasonKilled) s.killed = true;
+            s.n_rate_limited += rec.n_risk_rejected;
+            for (const Action& a : actions) {
+                if (a.type == kActCancel) {
+                    ex.send_cancel(t, a.order_id);
+                    ++s.n_cancels;
+                } else if (a.type == kActPlace) {
+                    ex.send_limit(t, a.order_id, a.side, a.px_usdt, a.qty_btc);
+                    ++s.n_orders;
+                } else {
+                    ex.send_market(t, a.order_id, a.side, a.qty_btc);
+                    ++s.n_orders;
                 }
-                qm.on_sent(ex.send_limit(t, r.side, r.px, r.qty), r);
-                ++s.n_orders;
             }
-            if (plan.market && sc.flatten_on_kill) {
-                ex.send_market(t, plan.market_side, plan.market_qty_btc);
-                qm.on_market_sent();
-                ++s.n_orders;
-            }
+            if (sinks.decision) sinks.decision(rec, actions);
         }
     }
     if (ev.n > 0) {

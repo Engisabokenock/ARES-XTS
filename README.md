@@ -477,7 +477,10 @@ ARES-XTS/
 │   │   ├── params.hpp            ✓ parameter file schema 2: parse + the rules JSON Schema cannot express
 │   │   ├── quote_manager.hpp     ✓ rounding, post-only, fee floor, min size, staleness, exposure cap, cancel/replace
 │   │   ├── simulator.hpp         ✓ simulated exchange (queue, latency, fees, rate limits) + whole-day runner
-│   │   └── hjb_table.hpp, unwind.hpp, shm_regime.hpp
+│   │   ├── trader.hpp            ✓ engine + quote manager + pre-trade check: one loop for backtest and live
+│   │   ├── unwind.hpp            ✓ Almgren–Chriss slices with a participation cap
+│   │   ├── hmm.hpp               ✓ forward/backward recursions, online regime filter
+│   │   └── hjb_table.hpp, shm_regime.hpp
 │   ├── src/capi.cpp              ✓ C interface loaded by Python
 │   ├── tests/test_engine.cpp     ✓
 │   └── bench/                    ✓ bench_features.cpp, std::map baseline book
@@ -508,12 +511,23 @@ ARES-XTS/
 │   │   │   └── hjb.py
 │   │   ├── execution/
 │   │   │   ├── markout.py        ✓ markouts per horizon and regime, ε
-│   │   │   └── queue_reactive.py, almgren_chriss.py, impact.py
+│   │   │   ├── almgren_chriss.py ✓ unwind schedule (reference of unwind.hpp)
+│   │   │   └── queue_reactive.py, impact.py
 │   │   ├── backtest/
 │   │   │   ├── mm_backtest.py    ✓ day -> events -> ares_sim_run -> report; CLI `backtest`
 │   │   │   └── pnl_split.py      ✓ spread, adverse selection, fees, inventory (exact)
-│   │   ├── adaptive/             model_health.py, drift_detection.py, online_calibration.py
-│   │   ├── simulation/, live/, api/, reinforcement/, research_lab/
+│   │   ├── adaptive/
+│   │   │   ├── model_health.py   ✓ green/amber/red/stop ladder from the monitors' alarms
+│   │   │   ├── drift_detection.py ✓ log-loss CUSUM, PIT calibration, Wasserstein drift
+│   │   │   └── online_calibration.py ✓ live fill-model check, σ and k/A re-estimates, proposals (never activated)
+│   │   ├── live/
+│   │   │   ├── runner.py         ✓ the live loop: wire ↔ trader, health, shadow engine, JSON logs, metrics
+│   │   │   ├── regime_stream.py  ✓ 100 ms grid regime filter + health monitors (live and backtest)
+│   │   │   ├── protocol.py       ✓ wire protocol v1: link client, fast validator
+│   │   │   ├── replay_gateway.py ✓ recorded day behind the wire, answered by the simulator (parity tests)
+│   │   │   └── soak.py           ✓ soak run: memory and heartbeats of gateway + loop
+│   │   ├── api/server.py         ✓ dashboard API, /metrics, the built dashboard
+│   │   ├── reinforcement/, research_lab/
 │   │   ├── tuning.py             ✓ `tune` and `validate`: no look-ahead, constraints, gates, freeze, archive
 │   │   ├── simulation/
 │   │   │   ├── scenarios.py      ✓ the eight adversarial scenarios as exact perturbations
@@ -544,7 +558,7 @@ ARES-XTS/
 │       ├── mock/matching.ts, venueServer.ts, wsServer.ts    ✓ mock venue with queue position, strict API
 │       ├── tools/roundTrips.ts                              ✓ testnet / mock round trips + disconnect drill
 │       └── tests/                                           ✓
-├── dashboard/                    TypeScript console
+├── dashboard/                    ✓ TypeScript console: API client, canvas charts, health ladder, kill switch (`npm run build` → dist/)
 ├── deploy/                       ✓ recorder Dockerfile + compose, systemd units, nightly backup, runbook
 ├── data/                         git-ignored: raw/, clean/, reports/
 └── docs/                         design.md, runbooks/
@@ -575,10 +589,10 @@ About 12 weeks for one developer to take the core live at minimum size, then abo
 - [x] Python: jump-diffusion HMM with Baum–Welch and online filter, parameter-recovery tests
 - [x] C++: HMM forward/backward recursions behind the C interface (full day: 0.23 s instead of 11 s), Python loops kept as the reference and fallback
 - [x] Python: statistical validation toolkit (purged walk-forward, block bootstrap, DSR, PBO, Holm/BH, trial registry)
-- [ ] Python: direction model, live runner, dashboard API
+- [ ] Python: direction model, live runner, dashboard API — *live runner and dashboard API done (M7); direction model pending*
 - [x] TypeScript: Binance book sync, offline simulator, recorder
 - [x] TypeScript: signed orders (HMAC and Ed25519), exercised end to end on the mock venue (M6); testnet run pending keys
-- [ ] TypeScript: dashboard live charts
+- [x] TypeScript: dashboard live charts (M7)
 
 ### Phase 1 / M1 — Recording and data pipeline (weeks 1–2)
 
@@ -722,6 +736,42 @@ Goal: every order type the engine can ask for works on Binance testnet, and the 
 
 Done when: 1,000 order round trips on testnet with zero orphaned orders, and a forced disconnect reconciles correctly (done on the mock venue; testnet run pending keys).
 
+### M7 — Live loop, model health and dashboard (weeks 7–9)
+
+Goal: the live process makes exactly the decisions the backtest makes, watches its own models, and can be watched and stopped by a person.
+
+- [x] One trader for backtest and live (ABI 6). `engine/include/ares/trader.hpp` is the engine, quote manager and pre-trade check that `ares_sim_run` drives; the live loop drives the same object, so a live decision is made by the backtest's code.
+- [x] `live/runner.py` turns gateway messages into Trader calls and the Trader's actions into wire orders:
+  - depth and snapshots go to `ares_trader_on_depth`, followed by a decision on every book event;
+  - the regime filter (`live/regime_stream.py`, the C++ `OnlineFilter`) steps every 100 ms grid point and calls `set_regime`;
+  - venue answers map to the backtest exchange's reports. Ack once; reject; fill with absolute size, the order's side and the fee in USDT; cancelled or cancel-reject by reason; market done exactly once for unwind slices;
+  - on `reconcile` it keeps the quotes it knows; vanished orders are reported cancelled, and a late ack for one is cancelled again;
+  - it sends heartbeats every second and treats gateway silence like a disconnect;
+  - kill, resume, hot reload (atomic; refused files leave the old one in force) and manual alarms run on the loop thread.
+- [x] Model health (`adaptive/`):
+  - `model_health.py`: the green → amber → red → stop ladder. A second red in a UTC day stops trading until a person resumes.
+  - `drift_detection.py`: CUSUM on HMM log-loss, PIT calibration, and Wasserstein distance of returns against the training sketch.
+  - `online_calibration.py`: live fill-model Brier check, σ and fill-curve re-estimates. A re-fit writes a proposal file (`config/params/proposals/`) and is never activated by the loop.
+- [x] Unwinds: `unwind.hpp` and `execution/almgren_chriss.py` slice kill-switch, cap-breach and health-red unwinds on an Almgren–Chriss schedule capped by participation. Each market order carries its cause.
+- [x] Shadow mode (`--shadow <file>`): a second Trader with candidate parameters trades on paper against the simulator's exchange on the same live data. Its results are in the dashboard state and in `<date>.shadow.jsonl`.
+- [x] Observability:
+  - one structured JSON line per decision with its reason code, plan flags and actions, plus fills, rejects, health changes, reconciles, kills and reloads (`data/logs/live/<UTC date>.jsonl`);
+  - Prometheus text at `GET /metrics`: counters, gauges and the handling-latency histogram.
+- [x] Dashboard (`dashboard/`, no runtime dependencies), served by the API from `dashboard/dist`:
+  - price with our bid and ask, inventory against its cap, PnL after fees, stacked regime probabilities, entropy;
+  - the health ladder with each alarm, working quotes and counters, and the shadow engine;
+  - kill and resume behind the bearer token; light and dark themes; reconnects by itself.
+
+  Dashboard state is v3 ([docs/contracts](docs/contracts/README.md)).
+- [x] Tests:
+  - **Live/backtest parity** (`test_live_parity.py`): a recorded day goes through the replay gateway (`live/replay_gateway.py`, the simulator's own exchange behind the wire) at 10× into the live runner over TCP. The runner's decision records and actions match `ares_sim_run`'s byte for byte. The suite runs a 2-minute synthetic day, the 30-minute golden day (with health red and its unwinds) and, marked slow, an hour; a 5-minute day run by hand matched on 3,000 decisions, 3,252 actions and 373 fills.
+  - **Full stack on the mock venue** (`test_live_integration.py`): the TypeScript gateway (signed REST, user-data stream, reconciliation, heartbeat rule) with the Python loop. Quotes are placed and acked, fills change inventory, the kill switch flattens, resume quotes again, health red pulls quotes and unwinds, and no heartbeat is missed.
+  - **Unit tests**: runner message mapping (`test_runner.py`), regime stream (step-wise against vectorized, C++ against Python), drift detectors (CUSUM average run length, PIT, W1), health ladder, online calibration, Almgren–Chriss against the closed form, and the C++ `OnlineFilter` against the forward recursion.
+  - **Soak** (`live/soak.py`): the mock gateway and the live loop run for a set time, with a kill/resume drill every 15 minutes and a health-alarm drill every 30. Memory of both processes is sampled: private commit on Windows, RSS elsewhere. The run passes when memory stays flat after warm-up (slope ≤ 1 MB/h, growth ≤ 16 MB) and no heartbeat is missed.
+- [ ] The 48-hour soak: `python -m ares.live.soak --hours 48`. Shorter runs pass (see the soak test); the full run needs a machine for two days.
+
+Done when: parity passes (done), and the soak shows no memory growth and no missed heartbeats (short runs pass; the 48-hour run is pending).
+
 ### Phase 2 — Regime model and parameters (weeks 3–4)
 
 - [ ] Fit the HMM on real data; choose 2, 3 or 4 states by out-of-sample likelihood — *tool built and tested (M3); real window pending*
@@ -749,12 +799,12 @@ Exit gate: go/no-go gates 1 and 2.
 ### Phase 4 — Testnet (weeks 8–10)
 
 - [x] TypeScript: post-only orders, cancel/replace, rounding, user-data stream, rate limiter, heartbeat (M6)
-- [ ] TypeScript: dashboard live charts
-- [ ] C++ + Python: live loop in market-making mode, parameter hot-reload
+- [x] TypeScript: dashboard live charts (M7)
+- [x] C++ + Python: live loop in market-making mode, parameter hot-reload (M7; on the mock venue, testnet run pending)
 - [ ] Ops: Docker, supervisor, alerts
-- [ ] Drills: kill switch, network cut, restart mid-position
-- [ ] Python: model-health monitor and ladder; C++ reads the health level
-- [ ] Python + C++: Almgren–Chriss unwind through the risk manager
+- [ ] Drills: kill switch, network cut, restart mid-position — *kill switch, forced disconnect and restart with leftover orders drilled on the mock venue (M6, M7); testnet pending*
+- [x] Python: model-health monitor and ladder; C++ reads the health level (M7)
+- [x] Python + C++: Almgren–Chriss unwind through the risk manager (M7)
 
 Exit gate: go/no-go gate 3.
 
@@ -794,14 +844,15 @@ The design document describes Phase 0 as already built in an earlier session, bu
 | Recorder: book sync, reconnecting stream, daily gzip files, 10-minute checkpoints, offline mock exchange | TypeScript | Built, tested; live mainnet runs clean (0 gaps, 0 crossed, 0 missing trades, 7/7 checkpoints matched) |
 | Recorder deployment: Docker image + compose, systemd units, nightly backup | Docker, bash | Image built and run live with a clean SIGTERM stop; backup script run against a local remote. Not yet on a server |
 | Data pipeline: event arrays, independent sync replay, checkpoint verification, columnar files, quality report, M1 gate | Python | Built, tested, including end-to-end tests against the TypeScript recorder |
-| Contracts: C ABI v5 (engine, HMM recursions, K-state quotes, whole-day simulator), wire protocol v1, parameter file schema 2 (2–4 states), dashboard API state v2 / params v1 | All | Built; each side tested against shared fixtures, plus a live Python ↔ TypeScript wire session |
+| Contracts: C ABI v6 (engine, HMM recursions, K-state quotes, whole-day simulator, live trader, exchange simulator, online regime filter, unwind schedule), wire protocol v1, parameter file schema 2 (2–4 states), dashboard API state v3 / params v1 | All | Built; each side tested against shared fixtures, plus a live Python ↔ TypeScript wire session |
 | M0 tooling: Makefile, CI workflow, -Werror, ASan/UBSan, clang-format/tidy, ruff, mypy strict, eslint/prettier, uv lock | All | `make ci` green on a fresh copy under Linux (WSL Ubuntu 24.04, GCC 13.3) |
 | Regime fit on recordings (`python -m ares fit`), fill curves per regime, parameter file v1 writer, regime report | Python + C++ loader | Built; end-to-end on synthetic recordings (recovers K, σ, k, A; file loads in both engines); real window pending |
 | Market-making simulator (`ares_sim_run`), quote manager, backtest with PnL split and markouts | C++ + Python | Built; property tests, golden replay, the three sanity checks, 24-hour day (36.8 M events) in 17.6 s |
 | Validation and tuning: SQLite trial registry, identifiability, CVaR objective, eight adversarial scenarios, min-max, `tune` / `validate` / `report`, freeze and archive | Python | Built; hand-computed DSR/PBO, exact-perturbation tests, byte-identical report regeneration, end-to-end freeze on synthetic recordings |
-| Direction model, live runner | Python | Not started |
+| Live loop: shared C++ trader, runner, regime stream, model-health ladder and drift monitors, Almgren–Chriss unwinds, shadow engine, JSON decision logs, metrics | C++ + Python | Built; byte-exact live/backtest parity over TCP, full-stack test on the mock venue, short soaks flat; 48-hour soak pending |
+| Direction model | Python | Not started |
 | Gateway order execution: post-only quotes, cancel-replace, user-data stream, rate limiter, heartbeat cancel-all, reconciliation, mock venue with queue position | TypeScript | Built; signatures match Binance's documented examples; 1,000 mock round trips with zero orphans and a clean forced-disconnect drill; testnet run pending keys |
-| Dashboard charts | TypeScript | Not started |
+| Dashboard: price and quotes, inventory, PnL, regime and entropy, health ladder, kill switch | TypeScript | Built; no runtime dependencies, light and dark themes, served by the API |
 
 ## 23. Quick start
 
@@ -831,6 +882,7 @@ npm run record -- --venue mock --duration-s 60              # offline mock excha
 npm run roundtrips -- --venue mock --n 1000 --disconnect-at 500      # M6 check on the mock venue
 npm run roundtrips -- --venue testnet --n 1000 --disconnect-at 500   # needs BINANCE_TESTNET_API_KEY / _API_SECRET
 npm run execute -- --venue testnet --orders on              # engine link + market data + orders (engine connects to wire.port)
+cd ../dashboard && npm install && npm run build && cd ../gateway   # dashboard -> dashboard/dist, served by the live loop
 
 cd ../strategy
 python -m ares convert                                      # data/raw -> data/clean/<SYMBOL>/<date>.npz + data/reports/
@@ -839,7 +891,13 @@ python -m ares fit --from 2026-11-09 --to 2026-12-02        # parameter file v1 
 python -m ares backtest --day 2026-11-10                    # C++ backtest of one day -> data/reports/backtest/
 python -m ares tune --params config/params/<fitted>.json --from <d> --to <d>      # validation days only
 python -m ares validate --params config/params/<tuned>.json --from <d> --to <d>   # test days; freeze + archive on pass
+ARES_DASHBOARD_TOKEN=<16+ chars> python -m ares.live.runner --params config/params/<frozen>.json   # live loop; connects to the gateway
+#   --shadow <candidate>.json  paper engine alongside   --proposals  write re-fit proposals   --dashboard-port N
+#   dashboard and /metrics on http://127.0.0.1:<dashboard.port> (localhost only; tunnel to reach it)
+python -m ares.live.soak --hours 48                         # M7 soak: mock gateway + live loop, memory and heartbeats -> data/reports/soak/
 ```
+
+The live loop sets `OPENBLAS_NUM_THREADS=1` before numpy loads (unless already set): one OpenBLAS thread pool per core added about 700 MB of committed memory and nothing the loop needs. Backtests now replay model-health rows like the live loop, so the golden backtest file was regenerated.
 
 Each recording line is one JSON record: `meta`, `depth`, `trade`, `snapshot` (REST, or the local book at each UTC rotation), `checkpoint` (REST, every 10 minutes, never applied to the book), `gap` and `status` (start, stop, connect, disconnect, watchdog, synced, error). The Python replay re-runs Binance's sync rules from the file alone, accounts for every millisecond as synced or lost (startup, gap, disconnect, stale, stopped), and rebuilds the book at each checkpoint's update id to compare the top 100 levels per side. Deployment: [deploy/README.md](deploy/README.md).
 

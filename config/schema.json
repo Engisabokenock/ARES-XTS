@@ -4,7 +4,7 @@
   "title": "ARES-XTS operational configuration",
   "description": "Numbers that matter but are not fitted: exchange filters, fees, operational thresholds. Fitted numbers live in config/params/.",
   "type": "object",
-  "required": ["schema", "symbol", "venue", "mode", "exchange", "account", "quoting", "features", "risk", "health", "live", "recorder", "data_quality", "dashboard", "wire"],
+  "required": ["schema", "symbol", "venue", "mode", "exchange", "account", "quoting", "features", "risk", "health", "unwind", "live", "recorder", "data_quality", "dashboard", "wire"],
   "properties": {
     "schema": { "const": 1 },
     "symbol": { "type": "string", "minLength": 1 },
@@ -57,10 +57,37 @@
     },
     "health": {
       "type": "object",
-      "required": ["amber_spread_mult", "amber_size_mult"],
+      "description": "Model-health ladder (README section 15): amber multipliers applied by the engine, and the market monitors (strategy/ares/adaptive/model_health.py).",
+      "required": ["amber_spread_mult", "amber_size_mult", "cusum_k_sd", "cusum_h_sd", "cusum_clip_sd", "pit_window", "pit_every",
+                   "w1_window", "w1_every", "w1_quantile", "w1_persist", "threshold_draws", "reference_steps", "reference_seed"],
       "properties": {
         "amber_spread_mult": { "type": "number", "minimum": 1 },
-        "amber_size_mult": { "type": "number", "minimum": 0, "maximum": 1 }
+        "amber_size_mult": { "type": "number", "minimum": 0, "maximum": 1 },
+        "cusum_k_sd": { "type": "number", "minimum": 0, "description": "CUSUM allowance, in standard deviations of the log-loss" },
+        "cusum_h_sd": { "type": "number", "exclusiveMinimum": 0, "description": "CUSUM threshold, in standard deviations" },
+        "cusum_clip_sd": { "type": "number", "exclusiveMinimum": 0, "description": "largest step of the CUSUM, in standard deviations" },
+        "pit_window": { "type": "integer", "minimum": 100 },
+        "pit_every": { "type": "integer", "minimum": 1 },
+        "w1_window": { "type": "integer", "minimum": 100 },
+        "w1_every": { "type": "integer", "minimum": 1 },
+        "w1_quantile": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1, "description": "threshold: this quantile of W1 over windows of the training (or simulated) reference" },
+        "w1_persist": { "type": "integer", "minimum": 1, "description": "consecutive checks over the threshold before an alarm" },
+        "threshold_draws": { "type": "integer", "minimum": 50 },
+        "reference_steps": { "type": "integer", "minimum": 1000, "description": "simulated steps when the parameter file has no fit.health_reference" },
+        "reference_seed": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "unwind": {
+      "type": "object",
+      "description": "Almgren–Chriss unwind for the kill switch and inventory-cap breaches (engine/include/ares/unwind.hpp). horizon_s 0 = one market order.",
+      "required": ["horizon_s", "risk_aversion_per_usdt", "impact_eta", "max_touch_participation", "depth_levels"],
+      "additionalProperties": false,
+      "properties": {
+        "horizon_s": { "type": "number", "minimum": 0, "maximum": 3600 },
+        "risk_aversion_per_usdt": { "type": "number", "minimum": 0 },
+        "impact_eta": { "type": "number", "exclusiveMinimum": 0, "description": "temporary impact, USDT s / BTC^2" },
+        "max_touch_participation": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+        "depth_levels": { "type": "integer", "minimum": 1, "maximum": 1000 }
       }
     },
     "live": {

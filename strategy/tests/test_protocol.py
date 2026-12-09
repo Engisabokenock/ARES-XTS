@@ -92,3 +92,28 @@ def test_cross_language_session_with_the_gateway():
     finally:
         proc.terminate()
         proc.wait(timeout=10)
+
+
+def _mutations(msg):
+    """Each valid message with one field dropped, retyped, or given a bad value, plus extras."""
+    yield {**msg, "extra": 1}
+    for k, v in msg.items():
+        yield {x: y for x, y in msg.items() if x != k}
+        for bad in (None, True, -1, 1.5, "", "x", "-0.1", "1e5", [], {}):
+            if bad != v or type(bad) is not type(v):
+                yield {**msg, k: bad}
+        if isinstance(v, str):
+            yield {**msg, k: v + " "}
+            yield {**msg, k: "0"}
+        if isinstance(v, list):
+            yield {**msg, k: v + [v[0]] if v else [1]}
+            yield {**msg, k: v + ["x"]}
+
+
+def test_fast_check_agrees_with_the_schema_on_fixtures_and_mutations():
+    # check() is the hot-path validator; jsonschema is the reference. They must agree on
+    # whether a message is valid for every fixture and thousands of near misses.
+    cases = VALID + [c["msg"] for c in INVALID] + [m for msg in VALID for m in _mutations(msg)]
+    assert len(cases) > 1000
+    disagree = [(m, P.check(m), P.errors(m)) for m in cases if (P.check(m) is None) != (P.errors(m) == [])]
+    assert disagree == [], disagree[:3]

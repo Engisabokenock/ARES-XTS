@@ -1,5 +1,5 @@
 {
-  "v": 2,
+  "v": 3,
   "ts_ms": 1793600000000,
   "symbol": "BTCUSDT",
   "book": { "bid_usdt": 67000.01, "ask_usdt": 67000.02, "microprice_usdt": 67000.016 },
@@ -10,5 +10,10 @@
   "health": "green",
   "risk_state": "ok",
   "limits": { "q_max_btc": 0.01, "max_notional_usdt": 1000, "daily_loss_usdt": 50, "max_drawdown": 0.03 },
-  "params_version": "2026-12-04_v1"
+  "params_version": "2026-12-04_v1",
+  "alarms": { "hmm_cusum": false, "hmm_pit": false, "market_w1": false },
+  "reds_today": 0,
+  "orders": [{ "side": "BUY", "price_usdt": 66925.0, "remaining_btc": 0.0001 }, { "side": "SELL", "price_usdt": 67075.0, "remaining_btc": 0.0001 }],
+  "counters": { "decisions": 18342, "fills": 57, "rejects": 12, "reconciles": 1, "heartbeats_missed": 0 },
+  "shadow": { "params_version": "2026-12-04_v1-proposal-20261208T101500Z", "decisions": 18342, "fills": 61, "inventory_btc": -0.0002, "equity_usdt": 1000.71 }
 }

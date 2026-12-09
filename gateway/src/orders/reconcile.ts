@@ -159,6 +159,7 @@ export class Reconciler {
       engineAnswered: keepList !== null,
     };
     this.history.push(report);
+    if (this.history.length > 100) this.history.splice(0, this.history.length - 100); // bounded
     if (this.history.length > 100) this.history.shift();
     this.o.log?.(
       `reconciled (${reason}): ${open.length} open, ${recovered} recovered, ${kept.length} kept, ${cancelled.length} cancelled` +

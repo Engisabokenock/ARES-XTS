@@ -3,8 +3,30 @@
 export type Health = 'green' | 'amber' | 'red' | 'stop';
 export type RiskState = 'ok' | 'pulled' | 'killed';
 
+export interface WorkingOrder {
+  side: 'BUY' | 'SELL';
+  price_usdt: number;
+  remaining_btc: number;
+}
+
+export interface ShadowSummary {
+  params_version: string;
+  decisions: number;
+  fills: number;
+  inventory_btc: number;
+  equity_usdt: number;
+}
+
+export interface Counters {
+  decisions: number;
+  fills: number;
+  rejects: number;
+  reconciles: number;
+  heartbeats_missed: number;
+}
+
 export interface DashboardState {
-  v: 2;
+  v: 3;
   ts_ms: number;
   symbol: string;
   book: { bid_usdt: number | null; ask_usdt: number | null; microprice_usdt: number | null };
@@ -17,6 +39,13 @@ export interface DashboardState {
   risk_state: RiskState;
   limits: { q_max_btc: number; max_notional_usdt: number; daily_loss_usdt: number; max_drawdown: number };
   params_version: string | null;
+  // v3 (M7): health monitors (true while alarming), reds in the UTC day, working quotes,
+  // live-loop counters, and the shadow engine (candidate parameters on paper) or null.
+  alarms: Record<string, boolean>;
+  reds_today: number;
+  orders: WorkingOrder[];
+  counters: Counters;
+  shadow: ShadowSummary | null;
 }
 
 export interface ParamsSummary {
@@ -38,7 +67,7 @@ const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object
 // Structural check of a state body; returns the first problem or null.
 export function checkState(x: unknown): string | null {
   if (!isObj(x)) return 'state must be an object';
-  if (x.v !== 2) return 'v: unsupported version';
+  if (x.v !== 3) return 'v: unsupported version';
   if (!isNum(x.ts_ms) || typeof x.symbol !== 'string') return 'ts_ms/symbol invalid';
   const b = x.book;
   if (!isObj(b) || !isNumOrNull(b.bid_usdt) || !isNumOrNull(b.ask_usdt) || !isNumOrNull(b.microprice_usdt))
@@ -74,5 +103,25 @@ export function checkState(x: unknown): string | null {
   if (!isObj(l) || !['q_max_btc', 'max_notional_usdt', 'daily_loss_usdt', 'max_drawdown'].every((k) => isNum(l[k])))
     return 'limits invalid';
   if (x.params_version !== null && typeof x.params_version !== 'string') return 'params_version invalid';
+  if (!isObj(x.alarms) || !Object.values(x.alarms).every((v) => typeof v === 'boolean')) return 'alarms invalid';
+  if (!isNum(x.reds_today) || x.reds_today < 0) return 'reds_today invalid';
+  if (
+    !Array.isArray(x.orders) ||
+    !x.orders.every(
+      (o) => isObj(o) && (o.side === 'BUY' || o.side === 'SELL') && isNum(o.price_usdt) && isNum(o.remaining_btc),
+    )
+  )
+    return 'orders invalid';
+  const c = x.counters;
+  if (!isObj(c) || !['decisions', 'fills', 'rejects', 'reconciles', 'heartbeats_missed'].every((k) => isNum(c[k])))
+    return 'counters invalid';
+  const sh = x.shadow;
+  if (
+    sh !== null &&
+    (!isObj(sh) ||
+      typeof sh.params_version !== 'string' ||
+      !['decisions', 'fills', 'inventory_btc', 'equity_usdt'].every((k) => isNum(sh[k])))
+  )
+    return 'shadow invalid';
   return null;
 }

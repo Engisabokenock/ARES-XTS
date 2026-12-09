@@ -16,7 +16,8 @@ export class DashboardClient {
   constructor(
     private readonly baseUrl: string,
     private readonly token?: string,
-    private readonly fetchImpl: typeof fetch = fetch,
+    // Bound: a browser refuses window.fetch called as a method of another object.
+    private readonly fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
   ) {}
 
   async state(): Promise<DashboardState> {

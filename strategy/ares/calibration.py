@@ -228,6 +228,20 @@ def crash_test(days: list[DayObs], p: R.JumpHMMParams, threshold: float, lead_s:
     }
 
 
+def _health_reference(train: list[np.ndarray], p: R.JumpHMMParams) -> dict[str, Any] | None:
+    """The model-health monitors' training reference (adaptive/model_health.py), or None without the engine."""
+    from ares.adaptive.model_health import HealthConfig, health_reference
+    from ares.core.config import load_config
+    from ares.core.engine import Library, find_library
+
+    if find_library() is None:
+        return None
+    try:
+        return health_reference(train, p, Library(), HealthConfig.from_config(load_config()))
+    except ValueError:
+        return None
+
+
 def _git_commit() -> str | None:
     try:
         out = subprocess.run(
@@ -392,6 +406,10 @@ def run_fit(s: FitSettings) -> FitOutcome:
         "policy_from": policy_src,
         "validation_pending": "dsr/pbo come from the backtest gates (README section 17); live refuses this file until then",
     }
+    ref = _health_reference(train, p)
+    if ref is not None:
+        doc["fit"]["health_reference"] = ref
+        _log(s, f"health reference: {ref['n']} training intervals (model-health thresholds for the live loop)")
     path = write_params(doc, release, params_dir)
     if path.stem != version:  # another writer took that version meanwhile; the report follows the file
         version = path.stem
