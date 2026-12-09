@@ -4,11 +4,16 @@
     python -m ares quality [--min-consecutive 7]
     python -m ares fit --from 2026-11-09 --to 2026-12-02 [--states 2 3 4] [--starts 20]
     python -m ares backtest --day 2026-11-10 [--params FILE] [--sim config/sim.json]
+    python -m ares tune --params FITTED --from D --to D [--trials 32]      (validation days only)
+    python -m ares validate --params TUNED --from D --to D                 (test days; one HTML report)
+    python -m ares report --run ID [--registry data/registry.sqlite] --out FILE
 
 Defaults read data/raw and write data/clean and data/reports at the repository root.
 `fit` writes config/params/<date>_v<N>.json and data/reports/params/<version>.md; it
 exits 0 when the historical validation passes and 3 when the file was written but a
-gate failed (the report says which).
+gate failed (the report says which). `tune` exits 3 when no candidate keeps every
+rule (nothing written); `validate` exits 3 when a gate fails (report written, nothing
+frozen) and 0 when the parameter file is frozen and archived with its report.
 """
 
 from __future__ import annotations
@@ -64,7 +69,100 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--sim", default=None, help="simulator settings (default config/sim.json)")
     b.add_argument("--report-dir", default=None, help="default data/reports/backtest")
     b.add_argument("--markout-s", type=float, default=5.0, help="horizon of the adverse-selection term")
+    t = sub.add_parser("tune", help="tune gamma, tau, pull threshold, entropy widening on validation days")
+    t.add_argument("--params", required=True, help="parameter file from `fit`")
+    t.add_argument("--from", dest="date_from", required=True)
+    t.add_argument("--to", dest="date_to", required=True)
+    t.add_argument("--symbol", default="BTCUSDT")
+    t.add_argument("--clean-dir", default=None)
+    t.add_argument("--params-dir", default=None)
+    t.add_argument("--registry", default=None, help="SQLite trial registry (default data/registry.sqlite)")
+    t.add_argument("--trials", type=int, default=32)
+    t.add_argument("--seed", type=int, default=0)
+    t.add_argument("--cvar-weight", type=float, default=1.0, help="lambda1, fixed before tuning")
+    t.add_argument("--inventory-weight", type=float, default=0.0, help="lambda2 per BTC^2")
+    t.add_argument("--cost-weight", type=float, default=0.0, help="lambda3 on fees")
+    t.add_argument("--sim", default=None)
+    t.add_argument(
+        "--config", default=None, help="operational config (default config/base.json), e.g. another fee tier"
+    )
+    v = sub.add_parser("validate", help="gates 1 and 2 on the test period; freeze and archive when they pass")
+    v.add_argument("--params", required=True, help="parameter file from `tune`")
+    v.add_argument("--from", dest="date_from", required=True)
+    v.add_argument("--to", dest="date_to", required=True)
+    v.add_argument("--symbol", default="BTCUSDT")
+    v.add_argument("--clean-dir", default=None)
+    v.add_argument("--params-dir", default=None)
+    v.add_argument("--registry", default=None, help="default: the one recorded in the tuned file")
+    v.add_argument("--report-dir", default=None)
+    v.add_argument("--archive-dir", default=None)
+    v.add_argument("--seed", type=int, default=0)
+    v.add_argument("--allow-losing-day", action="store_true", help="drop the no-losing-day rule (not recommended)")
+    v.add_argument("--sim", default=None)
+    v.add_argument("--config", default=None, help="must be the config the tuning used")
+    r = sub.add_parser("report", help="regenerate a validation report from the registry")
+    r.add_argument("--run", type=int, required=True)
+    r.add_argument("--registry", default=None)
+    r.add_argument("--out", required=True)
     args = ap.parse_args(argv)
+
+    if args.cmd in ("tune", "validate"):
+        from ares.core.config import load_config
+    if args.cmd == "tune":
+        from ares.backtest.mm_backtest import load_sim_config
+        from ares.control.objective import ObjectiveWeights
+        from ares.tuning import TuneSettings, run_tune
+
+        tout = run_tune(
+            TuneSettings(
+                params=Path(args.params),
+                date_from=args.date_from,
+                date_to=args.date_to,
+                symbol=args.symbol,
+                clean_dir=Path(args.clean_dir) if args.clean_dir else None,
+                params_dir=Path(args.params_dir) if args.params_dir else None,
+                registry=Path(args.registry) if args.registry else None,
+                n_trials=args.trials,
+                seed=args.seed,
+                weights=ObjectiveWeights(args.cvar_weight, args.inventory_weight, args.cost_weight),
+                sim=load_sim_config(args.sim) if args.sim else None,
+                config=load_config(args.config) if args.config else None,
+            )
+        )
+        return 0 if tout.params_path is not None else 3
+
+    if args.cmd == "validate":
+        from ares.backtest.mm_backtest import load_sim_config
+        from ares.tuning import Gates, ValidateSettings, run_validate
+
+        vout = run_validate(
+            ValidateSettings(
+                params=Path(args.params),
+                date_from=args.date_from,
+                date_to=args.date_to,
+                symbol=args.symbol,
+                clean_dir=Path(args.clean_dir) if args.clean_dir else None,
+                params_dir=Path(args.params_dir) if args.params_dir else None,
+                registry=Path(args.registry) if args.registry else None,
+                report_dir=Path(args.report_dir) if args.report_dir else None,
+                archive_dir=Path(args.archive_dir) if args.archive_dir else None,
+                seed=args.seed,
+                gates=Gates(no_losing_day=not args.allow_losing_day),
+                sim=load_sim_config(args.sim) if args.sim else None,
+                config=load_config(args.config) if args.config else None,
+            )
+        )
+        return 0 if vout.passed else 3
+
+    if args.cmd == "report":
+        from ares.tuning import default_registry
+        from ares.validation.registry import TrialRegistry
+        from ares.validation.report import render_html
+
+        reg = TrialRegistry(Path(args.registry) if args.registry else default_registry())
+        Path(args.out).write_text(render_html(reg.get(args.run)), encoding="utf-8", newline="\n")
+        print(f"written to {args.out}")
+        return 0
 
     if args.cmd == "fit":
         from ares.calibration import FitSettings, run_fit

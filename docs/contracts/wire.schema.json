@@ -9,7 +9,7 @@
     "v": { "const": 1 },
     "type": {
       "enum": ["status", "snapshot", "depth", "trade", "order_ack", "fill", "order_reject", "cancel_ack",
-               "place", "cancel", "cancel_all", "market", "heartbeat"]
+               "place", "cancel", "cancel_all", "market", "heartbeat", "replace", "reconcile", "reconcile_ack"]
     },
     "ts": { "type": "integer", "minimum": 0, "description": "exchange time, ms" },
     "rts": { "type": "integer", "minimum": 0, "description": "gateway receive time, ms" },
@@ -26,7 +26,30 @@
     "level": { "type": "array", "minItems": 2, "maxItems": 2, "prefixItems": [{ "$ref": "#/$defs/positive" }, { "$ref": "#/$defs/decimal" }] },
     "levels": { "type": "array", "items": { "$ref": "#/$defs/level" } },
     "clientId": { "type": "string", "pattern": "^[.A-Z:/a-z0-9_-]{1,36}$" },
-    "side": { "enum": ["BUY", "SELL"] }
+    "side": { "enum": ["BUY", "SELL"] },
+    "openOrder": {
+      "type": "object",
+      "required": ["clientId", "exchangeId", "side", "price", "qty", "filled"],
+      "additionalProperties": false,
+      "properties": {
+        "clientId": { "type": "string", "minLength": 1, "maxLength": 36 },
+        "exchangeId": { "type": "string", "minLength": 1 },
+        "side": { "$ref": "#/$defs/side" },
+        "price": { "$ref": "#/$defs/positive" },
+        "qty": { "$ref": "#/$defs/positive" },
+        "filled": { "$ref": "#/$defs/decimal" }
+      }
+    },
+    "balance": {
+      "type": "object",
+      "required": ["asset", "free", "locked"],
+      "additionalProperties": false,
+      "properties": {
+        "asset": { "type": "string", "minLength": 1 },
+        "free": { "$ref": "#/$defs/decimal" },
+        "locked": { "$ref": "#/$defs/decimal" }
+      }
+    }
   },
   "allOf": [
     {
@@ -107,6 +130,40 @@
     {
       "if": { "properties": { "type": { "const": "cancel" } } },
       "then": { "required": ["clientId"], "properties": { "clientId": { "$ref": "#/$defs/clientId" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "replace" } } },
+      "then": {
+        "required": ["clientId", "cancelClientId", "side", "price", "qty", "postOnly"],
+        "properties": {
+          "clientId": { "$ref": "#/$defs/clientId" },
+          "cancelClientId": { "$ref": "#/$defs/clientId" },
+          "side": { "$ref": "#/$defs/side" },
+          "price": { "$ref": "#/$defs/positive" },
+          "qty": { "$ref": "#/$defs/positive" },
+          "postOnly": { "const": true }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "reconcile" } } },
+      "then": {
+        "required": ["reason", "orders", "balances"],
+        "properties": {
+          "reason": { "type": "string" },
+          "orders": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/openOrder" } },
+          "balances": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/balance" } }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "reconcile_ack" } } },
+      "then": {
+        "required": ["keep"],
+        "properties": {
+          "keep": { "type": "array", "maxItems": 1000, "uniqueItems": true, "items": { "$ref": "#/$defs/clientId" } }
+        }
+      }
     },
     {
       "if": { "properties": { "type": { "const": "market" } } },

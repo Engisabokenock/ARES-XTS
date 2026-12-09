@@ -274,7 +274,7 @@ Latency target: quote decision < 100 µs after a book event. **Staleness guard:*
 The only component that talks to Binance.
 
 - **Market data:** `<symbol>@depth@100ms` + `<symbol>@aggTrade`; Binance's documented book sync (buffer, snapshot, drop u ≤ lastUpdateId, restart on gap); watchdog reconnect after 15 s with back-off to 30 s; recording mode.
-- **Orders:** post-only `LIMIT_MAKER`, cancel-and-replace only on ≥ 1 tick moves, user-data stream, tick/lot rounding and min-notional, rate-limit tracking.
+- **Orders:** post-only `LIMIT_MAKER`, cancel-and-replace only on ≥ 1 tick moves, user-data stream, tick/lot rounding and min-notional, rate-limit tracking (M6, below). Every request with an unknown outcome is looked up rather than assumed. Missed events are recovered by reconciliation after any reconnect. The gateway pulls its quotes whenever it cannot see fills.
 - **Safety:** market data defaults to an offline simulator; orders default to off; mainnet requires `ALLOW_MAINNET_ORDERS=I_UNDERSTAND_REAL_MONEY`; order venue must match the market-data venue.
 - **Dashboard:** price with quotes, inventory, equity, regime probabilities, fills, event log, risk status, kill switch.
 
@@ -504,7 +504,8 @@ ARES-XTS/
 │   │   │   ├── hsmm.py, changepoint.py, particle.py, direction.py
 │   │   ├── control/
 │   │   │   ├── avellaneda.py     ✓ Python reference of the C++ quote formula
-│   │   │   └── hjb.py, objective.py
+│   │   │   ├── objective.py      ✓ CVaR-penalised objective (Rockafellar–Uryasev), robust scores, hard rules
+│   │   │   └── hjb.py
 │   │   ├── execution/
 │   │   │   ├── markout.py        ✓ markouts per horizon and regime, ε
 │   │   │   └── queue_reactive.py, almgren_chriss.py, impact.py
@@ -513,13 +514,19 @@ ARES-XTS/
 │   │   │   └── pnl_split.py      ✓ spread, adverse selection, fees, inventory (exact)
 │   │   ├── adaptive/             model_health.py, drift_detection.py, online_calibration.py
 │   │   ├── simulation/, live/, api/, reinforcement/, research_lab/
+│   │   ├── tuning.py             ✓ `tune` and `validate`: no look-ahead, constraints, gates, freeze, archive
+│   │   ├── simulation/
+│   │   │   ├── scenarios.py      ✓ the eight adversarial scenarios as exact perturbations
+│   │   │   └── minmax.py         ✓ worst-scenario score and must-hold rules
 │   │   └── validation/
+│   │       ├── identifiability.py ✓ multi-start agreement, Fisher information conditioning
+│   │       ├── report.py         ✓ HTML report, a pure function of one registry record
 │   │       ├── walk_forward.py   ✓ purged, embargoed splits
 │   │       ├── bootstrap.py      ✓ block bootstrap intervals
 │   │       ├── dsr.py            ✓ deflated Sharpe ratio
 │   │       ├── pbo.py            ✓ CSCV probability of backtest overfitting
 │   │       ├── multitest.py      ✓ Holm, Benjamini–Hochberg
-│   │       └── registry.py       ✓ every trial logged (N for the DSR)
+│   │       └── registry.py       ✓ every trial logged in SQLite, returns included (N for the DSR, PBO)
 │   └── tests/                    ✓ one test file per model
 ├── gateway/                      TypeScript exchange edge (Layer 6)
 │   └── src/
@@ -529,6 +536,13 @@ ARES-XTS/
 │       ├── market-data/websocket.ts                         ✓ watchdog, exponential back-off
 │       ├── market-data/binanceSource.ts, mockSource.ts      ✓ live stream, offline mock exchange
 │       ├── recorder/recorder.ts, recordSession.ts           ✓ daily files, sync/gap records
+│       ├── orders/quoteExecutor.ts, orderTracker.ts         ✓ place/replace/cancel/market, one message per fact
+│       ├── orders/userDataStream.ts, reconcile.ts           ✓ WebSocket API user data, reconnect reconciliation
+│       ├── orders/rateLimiter.ts, heartbeat.ts              ✓ header-driven pacing, cancel-all on engine silence
+│       ├── orders/rest.ts, signing.ts, filters.ts, decimal.ts ✓ signed REST, exact tick/lot rounding
+│       ├── orders/executionGateway.ts, marketFeed.ts        ✓ assembled execution side, book to the engine
+│       ├── mock/matching.ts, venueServer.ts, wsServer.ts    ✓ mock venue with queue position, strict API
+│       ├── tools/roundTrips.ts                              ✓ testnet / mock round trips + disconnect drill
 │       └── tests/                                           ✓
 ├── dashboard/                    TypeScript console
 ├── deploy/                       ✓ recorder Dockerfile + compose, systemd units, nightly backup, runbook
@@ -563,7 +577,7 @@ About 12 weeks for one developer to take the core live at minimum size, then abo
 - [x] Python: statistical validation toolkit (purged walk-forward, block bootstrap, DSR, PBO, Holm/BH, trial registry)
 - [ ] Python: direction model, live runner, dashboard API
 - [x] TypeScript: Binance book sync, offline simulator, recorder
-- [ ] TypeScript: signed testnet orders
+- [x] TypeScript: signed orders (HMAC and Ed25519), exercised end to end on the mock venue (M6); testnet run pending keys
 - [ ] TypeScript: dashboard live charts
 
 ### Phase 1 / M1 — Recording and data pipeline (weeks 1–2)
@@ -650,6 +664,64 @@ Goal: a backtest of passive quoting that can be trusted.
 
 Done when: sanity checks pass (done), a one-day backtest runs in under 60 seconds (done: a synthetic 24-hour day at 10 levels, 36.8 M events, 17.6 s end to end on a laptop Ryzen 5 4650U — 14.0 s building events in Python, 3.4 s in the C++ simulator; test budget 60 s), and the PnL split sums exactly (done).
 
+### M5 — Validation, tuning and adversarial tests (weeks 6–7)
+
+Goal: a frozen parameter set with honest evidence behind it.
+
+**The loss rule.** No method can promise that a market maker never loses money: prices gap through any quote and venues fail. What the system does instead is make "no loss" a gate it must pass, never a hope: a parameter set is only frozen if it made money on every single unseen test day after fees, and kept every stress rule; live, the C++ risk manager stops the day at the daily loss limit whatever happens. A candidate that never trades loses nothing and is worth nothing, so it is not eligible either.
+
+- [x] `validation/` — walk-forward, block bootstrap, deflated Sharpe ratio, PBO (CSCV), Holm/BH, `identifiability.py` (multi-start agreement and the condition number of the observed Fisher information), and `registry.py` on SQLite: every trial with its config, metrics and return series (exact float64), so DSR, PBO and the report can be recomputed bit for bit
+- [x] `control/objective.py` — J = E[PnL] − λ₁ CVaR₉₉(loss) − λ₂ E[q²] − λ₃ TC on one-minute PnL; CVaR by the Rockafellar–Uryasev minimisation (exact for empirical distributions, held equal to the tail mean by property tests); worst-scenario and quantile scoring; the hard rules (no losing day, daily loss limit, Clopper–Pearson bound on P(breach))
+- [x] `simulation/` — the eight adversarial scenarios as exact perturbations of a recorded day (liquidity disappears, spread explodes, volatility explosion, Hawkes jump cascade, spoof walls, cancellation race, exchange disconnect, correlated shock) and the min-max test with per-scenario must-hold rules
+- [x] CLI: `python -m ares tune` (validation days only; Latin hypercube over γ, τ, pull threshold, entropy widening; feasible = traded at a profit, no losing day, inside the loss limit, every scenario rule held; best by min(J, worst scenario J)) and `python -m ares validate` (test days, one HTML report); `python -m ares report --run <id>` regenerates a report from the registry
+- [x] Look-ahead is refused: tuning starts after the HMM's training days, testing after the tuning days; validation must run under the exact config and simulator settings the tuning used (SHA-256 recorded in the tuned file)
+- [x] Freeze: when gates 1 and 2 pass, the parameter file gets its real DSR and PBO (so the live loop accepts it) and is archived with its report and registry record under `data/archive/<version>/` with SHA-256 checksums
+- [x] Tests: DSR and PBO against hand-computed examples; each scenario generator produces exactly its intended perturbation (and nothing outside its window); reports regenerate byte for byte from the registry; tune → validate → freeze → archive end to end; a never-trading candidate is refused; a failed gate freezes nothing; overlapping periods are refused
+- [ ] Freeze parameter set v1 for testnet on the real recordings (needs the M3 fit on real data first)
+
+Gate 1 (test period): positive after fees, Sharpe > 2 on one-minute returns (annualised), max drawdown inside the limit, profit not from one day, DSR > 0.95 with N = every tuning trial, PBO < 0.2, and no losing day. Gate 2: on every test day all eight scenarios keep their rules (loss inside the daily limit, inventory inside the cap, no taker fill in a blown-out book, no fill while disconnected, stale-quote cost under budget).
+
+What the synthetic runs show: at the retail maker fee (0.075%) the fee floor forbids every quote on BTCUSDT, so `tune` honestly finds nothing to freeze; on a market that rewards passive quoting (low volatility, uninformed flow, a maker rebate) it finds feasible candidates and the test period passes both gates. The deciding lever on real data is the fee tier (§17), not more parameters.
+
+Done when: gates 1 and 2 pass on the test period and the report and parameter file are archived together (done on synthetic recordings; real window pending).
+
+### M6 — Gateway execution (weeks 5–7, in parallel with M4–M5)
+
+Goal: every order type the engine can ask for works on Binance testnet, and the gateway recovers cleanly from any disconnect.
+
+- [x] `orders/quoteExecutor.ts` speaks protocol v1:
+  - post-only `LIMIT_MAKER` places;
+  - cancel;
+  - `replace` through `POST /api/v3/order/cancelReplace` (`STOP_ON_FAILURE`, `orderRateLimitExceededMode=CANCEL_ONLY`);
+  - `cancel_all` through `DELETE /api/v3/openOrders`;
+  - `MARKET` unwind slices.
+
+  A cancel for an order still in flight waits for it, and a `cancel_all` also catches places in flight. A timeout, lost connection or 5xx is an unknown outcome: the order is looked up by clientId before anything is reported, never assumed rejected.
+- [x] `orders/userDataStream.ts` uses the method Binance documents at build time: a WebSocket API connection with `userDataStream.subscribe.signature` (the listen-key REST stream is no longer documented). An application ping detects dead links, and the stream reconnects with back-off. Every (re)subscription triggers a reconciliation.
+- [x] `orders/rateLimiter.ts` reads `X-MBX-USED-WEIGHT-*` and `X-MBX-ORDER-COUNT-*` on every response (limits from `exchangeInfo.rateLimits`) and counts requests in flight. New orders stop at 80% of a limit; cancels may use up to 95%. A 429 or 418 stops everything until `Retry-After`.
+- [x] `orders/heartbeat.ts`: three missed engine heartbeats (or the socket closing) cancel all open orders, retried until it succeeds.
+- [x] Reconciliation on every reconnect (`orders/reconcile.ts`):
+  1. Fetch open orders and balances.
+  2. Recover outcomes missed while blind: fills by trade id from `myTrades`, cancels by order lookup, each delivered exactly once.
+  3. Send `reconcile` to the engine and wait for `reconcile_ack`.
+  4. Cancel everything the engine does not recognise; nothing is kept if it does not answer.
+
+  While the user-data stream is down the gateway pulls its quotes and refuses new ones.
+- [x] `orders/orderTracker.ts` is the single source of order messages: each ack, reject, fill (keyed by trade id, SELL negative) and cancel reaches the engine once, whatever order REST responses, stream events and lookups arrive in. Prices and quantities are exact decimals (`orders/decimal.ts`). `orders/filters.ts` rounds to the tick and lot in the passive direction and refuses locally whatever is illegal after rounding (min quantity, min notional, price band).
+- [x] Mock venue (`mock/`): the matching engine has resting orders and queue position (FIFO; visible cancels shrink the queue ahead in proportion; trade-through and book-cross fills; post-only rejection; balances and fees). It sits behind a strict HTTP and WebSocket API server that checks signatures, timestamps and rate limits, returns Binance's headers, and can inject faults (lost responses, 500s, cut user-data links, fills while the gateway is blind).
+- [x] `gateway execute`: engine link, synced market data to the engine (`marketFeed.ts`) and order execution in one process. Orders are off unless `--orders on`; mainnet needs `ALLOW_MAINNET_ORDERS=I_UNDERSTAND_REAL_MONEY`; one venue serves both market data and orders.
+- [x] Protocol v1 gains `replace`, `reconcile` and `reconcile_ack` (schema, fixtures and both validators; [docs/contracts](docs/contracts/README.md)).
+- [x] Tests:
+  - signing matches Binance's two documented example signatures (REST and WebSocket API), and Ed25519 signatures verify;
+  - tick and lot rounding, including 5,000 random cases checking legal, passive and within one tick and one step;
+  - every message is validated against the contract;
+  - integration against the mock venue: queue position, lost responses, user-data loss, restart with leftover orders, engine silence, rate-limit pacing;
+  - `src/tools/roundTrips.ts` places, replaces, cancels and fills, with a forced-disconnect drill.
+- [x] 1,000 round trips on the mock venue (`npm run roundtrips -- --venue mock`): 2,042 orders, zero orphans, every order answered and closed exactly once, no 429. In the forced disconnect, the fill missed while blind was delivered once, the cancel made behind the gateway's back was acknowledged once, and the orphan was cancelled.
+- [ ] The same 1,000 round trips and disconnect drill on Binance testnet (`npm run roundtrips -- --venue testnet`; needs testnet keys in `BINANCE_TESTNET_API_KEY` / `BINANCE_TESTNET_API_SECRET`)
+
+Done when: 1,000 order round trips on testnet with zero orphaned orders, and a forced disconnect reconciles correctly (done on the mock venue; testnet run pending keys).
+
 ### Phase 2 — Regime model and parameters (weeks 3–4)
 
 - [ ] Fit the HMM on real data; choose 2, 3 or 4 states by out-of-sample likelihood — *tool built and tested (M3); real window pending*
@@ -666,17 +738,17 @@ Exit gate: HMM passes historical validation and the crash test; k fit quality re
 - [x] C++: queue-position fill model; fees, latency, rate limits in the simulator
 - [x] C++: quote manager (cancel/replace tolerance, post-only, fee floor, staleness guard)
 - [x] Python: market-making backtest with PnL split
-- [ ] Python: CVaR-penalised robust objective; tune γ, τ, pull threshold on validation only
+- [x] Python: CVaR-penalised robust objective; tune γ, τ, pull threshold on validation only (M5)
 - [x] Python: trial registry, DSR, PBO and block-bootstrap reports (library)
 - [x] Python: the three sanity checks
 - [ ] Python: queue-reactive fill model and markouts; ε = maker fee + expected markout — *markouts and ε done; queue-reactive model pending*
-- [ ] Python: adversarial simulator (eight scenarios, min-max test)
+- [x] Python: adversarial simulator (eight scenarios, min-max test) (M5)
 
 Exit gate: go/no-go gates 1 and 2.
 
 ### Phase 4 — Testnet (weeks 8–10)
 
-- [ ] TypeScript: post-only orders, cancel/replace, rounding, user-data stream, rate limiter, heartbeat
+- [x] TypeScript: post-only orders, cancel/replace, rounding, user-data stream, rate limiter, heartbeat (M6)
 - [ ] TypeScript: dashboard live charts
 - [ ] C++ + Python: live loop in market-making mode, parameter hot-reload
 - [ ] Ops: Docker, supervisor, alerts
@@ -726,8 +798,10 @@ The design document describes Phase 0 as already built in an earlier session, bu
 | M0 tooling: Makefile, CI workflow, -Werror, ASan/UBSan, clang-format/tidy, ruff, mypy strict, eslint/prettier, uv lock | All | `make ci` green on a fresh copy under Linux (WSL Ubuntu 24.04, GCC 13.3) |
 | Regime fit on recordings (`python -m ares fit`), fill curves per regime, parameter file v1 writer, regime report | Python + C++ loader | Built; end-to-end on synthetic recordings (recovers K, σ, k, A; file loads in both engines); real window pending |
 | Market-making simulator (`ares_sim_run`), quote manager, backtest with PnL split and markouts | C++ + Python | Built; property tests, golden replay, the three sanity checks, 24-hour day (36.8 M events) in 17.6 s |
+| Validation and tuning: SQLite trial registry, identifiability, CVaR objective, eight adversarial scenarios, min-max, `tune` / `validate` / `report`, freeze and archive | Python | Built; hand-computed DSR/PBO, exact-perturbation tests, byte-identical report regeneration, end-to-end freeze on synthetic recordings |
 | Direction model, live runner | Python | Not started |
-| Gateway order execution, dashboard charts | TypeScript | Not started (wire link and API client exist) |
+| Gateway order execution: post-only quotes, cancel-replace, user-data stream, rate limiter, heartbeat cancel-all, reconciliation, mock venue with queue position | TypeScript | Built; signatures match Binance's documented examples; 1,000 mock round trips with zero orphans and a clean forced-disconnect drill; testnet run pending keys |
+| Dashboard charts | TypeScript | Not started |
 
 ## 23. Quick start
 
@@ -754,12 +828,17 @@ npm test                                                    # sync, rotation, mo
 npm run record -- --venue mainnet --symbol BTCUSDT          # runs until Ctrl+C; writes ../data/raw/BTCUSDT/<UTC date>.ndjson.gz
 npm run record -- --venue mock --duration-s 60              # offline mock exchange (the default venue)
 # options: --flush-s 60  --checkpoint-s 600  --exit-if-silent-s 300; mock only: --fast --seed N --start-ms MS --drop-steps 400,900
+npm run roundtrips -- --venue mock --n 1000 --disconnect-at 500      # M6 check on the mock venue
+npm run roundtrips -- --venue testnet --n 1000 --disconnect-at 500   # needs BINANCE_TESTNET_API_KEY / _API_SECRET
+npm run execute -- --venue testnet --orders on              # engine link + market data + orders (engine connects to wire.port)
 
 cd ../strategy
 python -m ares convert                                      # data/raw -> data/clean/<SYMBOL>/<date>.npz + data/reports/
 python -m ares quality                                      # summary table + M1 gate -> data/reports/quality_summary.md
 python -m ares fit --from 2026-11-09 --to 2026-12-02        # parameter file v1 -> config/params/<date>_v<N>.json + data/reports/params/
 python -m ares backtest --day 2026-11-10                    # C++ backtest of one day -> data/reports/backtest/
+python -m ares tune --params config/params/<fitted>.json --from <d> --to <d>      # validation days only
+python -m ares validate --params config/params/<tuned>.json --from <d> --to <d>   # test days; freeze + archive on pass
 ```
 
 Each recording line is one JSON record: `meta`, `depth`, `trade`, `snapshot` (REST, or the local book at each UTC rotation), `checkpoint` (REST, every 10 minutes, never applied to the book), `gap` and `status` (start, stop, connect, disconnect, watchdog, synced, error). The Python replay re-runs Binance's sync rules from the file alone, accounts for every millisecond as synced or lost (startup, gap, disconnect, stale, stopped), and rebuilds the book at each checkpoint's update id to compare the top 100 levels per side. Deployment: [deploy/README.md](deploy/README.md).

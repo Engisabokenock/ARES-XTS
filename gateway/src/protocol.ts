@@ -33,7 +33,35 @@ export type WireMessage =
   | (Base & { type: 'cancel'; clientId: string })
   | (Base & { type: 'cancel_all' })
   | (Base & { type: 'market'; clientId: string; side: OrderSide; qty: string })
-  | (Base & { type: 'heartbeat' });
+  | (Base & { type: 'heartbeat' })
+  | (Base & {
+      type: 'replace';
+      clientId: string;
+      cancelClientId: string;
+      side: OrderSide;
+      price: string;
+      qty: string;
+      postOnly: true;
+    })
+  | (Base & { type: 'reconcile'; reason: string; orders: OpenOrder[]; balances: Balance[] })
+  | (Base & { type: 'reconcile_ack'; keep: string[] });
+
+// One open order on the exchange, as reported to the engine after a reconnect.
+// clientId is whatever the exchange holds: orders placed by hand may not match CLIENT_ID.
+export interface OpenOrder {
+  clientId: string;
+  exchangeId: string;
+  side: OrderSide;
+  price: string;
+  qty: string;
+  filled: string;
+}
+
+export interface Balance {
+  asset: string;
+  free: string;
+  locked: string;
+}
 
 export type MessageType = WireMessage['type'];
 export type OrderStatus = 'NEW' | 'PARTIALLY_FILLED' | 'FILLED' | 'CANCELED' | 'EXPIRED' | 'REJECTED';
@@ -60,7 +88,38 @@ const FIELDS: Record<MessageType, { required: string[]; optional?: string[] }> =
   cancel_all: { required: [] },
   market: { required: ['clientId', 'side', 'qty'] },
   heartbeat: { required: [] },
+  replace: { required: ['clientId', 'cancelClientId', 'side', 'price', 'qty', 'postOnly'] },
+  reconcile: { required: ['reason', 'orders', 'balances'] },
+  reconcile_ack: { required: ['keep'] },
 };
+
+const MAX_ITEMS = 1000;
+const ORDER_KEYS = ['clientId', 'exchangeId', 'side', 'price', 'qty', 'filled'];
+const BALANCE_KEYS = ['asset', 'free', 'locked'];
+
+function exactKeys(x: unknown, keys: string[]): x is Record<string, unknown> {
+  if (typeof x !== 'object' || x === null || Array.isArray(x)) return false;
+  const k = Object.keys(x);
+  return k.length === keys.length && keys.every((n) => n in x);
+}
+
+function openOrderOk(x: unknown): boolean {
+  if (!exactKeys(x, ORDER_KEYS)) return false;
+  return (
+    typeof x.clientId === 'string' &&
+    x.clientId.length >= 1 &&
+    x.clientId.length <= 36 &&
+    nonEmpty(x.exchangeId) &&
+    (x.side === 'BUY' || x.side === 'SELL') &&
+    isStr(x.price, POSITIVE) &&
+    isStr(x.qty, POSITIVE) &&
+    isStr(x.filled, DECIMAL)
+  );
+}
+
+function balanceOk(x: unknown): boolean {
+  return exactKeys(x, BALANCE_KEYS) && nonEmpty(x.asset) && isStr(x.free, DECIMAL) && isStr(x.locked, DECIMAL);
+}
 
 const isInt = (x: unknown, min = 0): boolean => typeof x === 'number' && Number.isInteger(x) && x >= min;
 const isStr = (x: unknown, re: RegExp): boolean => typeof x === 'string' && re.test(x);
@@ -124,6 +183,27 @@ export function validateMessage(m: unknown): string | null {
       if (o.side !== 'BUY' && o.side !== 'SELL') return 'side: must be BUY or SELL';
       if (!isStr(o.price, POSITIVE) || !isStr(o.qty, POSITIVE)) return 'price/qty: must be positive decimals';
       if (o.postOnly !== true) return 'postOnly: quotes are always post-only';
+      break;
+    case 'replace':
+      if (!isStr(o.cancelClientId, CLIENT_ID)) return 'cancelClientId: invalid';
+      if (o.side !== 'BUY' && o.side !== 'SELL') return 'side: must be BUY or SELL';
+      if (!isStr(o.price, POSITIVE) || !isStr(o.qty, POSITIVE)) return 'price/qty: must be positive decimals';
+      if (o.postOnly !== true) return 'postOnly: quotes are always post-only';
+      break;
+    case 'reconcile':
+      if (typeof o.reason !== 'string') return 'reason: must be a string';
+      if (!Array.isArray(o.orders) || o.orders.length > MAX_ITEMS || !o.orders.every(openOrderOk)) {
+        return 'orders: each must be {clientId, exchangeId, side, price, qty, filled}';
+      }
+      if (!Array.isArray(o.balances) || o.balances.length > MAX_ITEMS || !o.balances.every(balanceOk)) {
+        return 'balances: each must be {asset, free, locked} with decimal strings';
+      }
+      break;
+    case 'reconcile_ack':
+      if (!Array.isArray(o.keep) || o.keep.length > MAX_ITEMS || !o.keep.every((k) => isStr(k, CLIENT_ID))) {
+        return 'keep: must be an array of clientIds';
+      }
+      if (new Set(o.keep).size !== o.keep.length) return 'keep: clientIds must be unique';
       break;
     case 'market':
       if (o.side !== 'BUY' && o.side !== 'SELL') return 'side: must be BUY or SELL';

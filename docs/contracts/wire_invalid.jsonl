@@ -26,3 +26,12 @@
 {"why": "unknown extra field", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "heartbeat", "extra": true}}
 {"why": "field from another message type", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "heartbeat", "price": "1"}}
 {"why": "market without side", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "market", "clientId": "u-1793600000015-1", "qty": "0.002"}}
+{"why": "replace that is not post-only", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "replace", "clientId": "q-2", "cancelClientId": "q-1", "side": "BUY", "price": "1.5", "qty": "0.1", "postOnly": false}}
+{"why": "replace without the order to cancel", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "replace", "clientId": "q-2", "side": "BUY", "price": "1.5", "qty": "0.1", "postOnly": true}}
+{"why": "replace with a zero price", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "replace", "clientId": "q-2", "cancelClientId": "q-1", "side": "SELL", "price": "0.00", "qty": "0.1", "postOnly": true}}
+{"why": "reconcile without balances", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "reconcile", "reason": "x", "orders": []}}
+{"why": "reconcile order with a negative fill", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "reconcile", "reason": "x", "orders": [{"clientId": "a", "exchangeId": "1", "side": "BUY", "price": "1", "qty": "1", "filled": "-1"}], "balances": []}}
+{"why": "reconcile order with an extra field", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "reconcile", "reason": "x", "orders": [{"clientId": "a", "exchangeId": "1", "side": "BUY", "price": "1", "qty": "1", "filled": "0", "status": "NEW"}], "balances": []}}
+{"why": "reconcile balance as a number", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "reconcile", "reason": "x", "orders": [], "balances": [{"asset": "BTC", "free": 0.1, "locked": "0"}]}}
+{"why": "reconcile_ack keeping the same order twice", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "reconcile_ack", "keep": ["q-1", "q-1"]}}
+{"why": "reconcile_ack with an invalid clientId", "msg": {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "reconcile_ack", "keep": ["has space"]}}

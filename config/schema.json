@@ -113,6 +113,24 @@
         "heartbeat_s": { "type": "number", "exclusiveMinimum": 0 },
         "missed_heartbeats": { "type": "integer", "minimum": 1 }
       }
+    },
+    "gateway": {
+      "type": "object",
+      "description": "Order execution in the TypeScript gateway (M6). Cancels keep headroom above the fraction at which new orders stop.",
+      "required": ["recv_window_ms", "request_timeout_s", "rate_soft_fraction", "rate_cancel_fraction", "user_data_ping_s",
+                   "user_data_timeout_s", "reconcile_ack_timeout_s", "backoff_min_s", "backoff_max_s"],
+      "additionalProperties": false,
+      "properties": {
+        "recv_window_ms": { "type": "integer", "minimum": 1, "maximum": 60000 },
+        "request_timeout_s": { "type": "number", "exclusiveMinimum": 0 },
+        "rate_soft_fraction": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+        "rate_cancel_fraction": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+        "user_data_ping_s": { "type": "number", "exclusiveMinimum": 0 },
+        "user_data_timeout_s": { "type": "number", "exclusiveMinimum": 0 },
+        "reconcile_ack_timeout_s": { "type": "number", "exclusiveMinimum": 0 },
+        "backoff_min_s": { "type": "number", "exclusiveMinimum": 0 },
+        "backoff_max_s": { "type": "number", "exclusiveMinimum": 0 }
+      }
     }
   }
 }

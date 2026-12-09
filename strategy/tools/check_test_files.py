@@ -1,4 +1,4 @@
-"""CI rule: every module in ares/{models,control,execution,adaptive,features,backtest}/ has a tests/test_<module>.py.
+"""CI rule: every module in ares/{models,control,execution,adaptive,features,backtest,simulation}/ has a tests/test_<module>.py.
 
 Run from strategy/:  python tools/check_test_files.py
 Exits 1 and lists the modules that lack a test file.
@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGES = ("models", "control", "execution", "adaptive", "features", "backtest")
+PACKAGES = ("models", "control", "execution", "adaptive", "features", "backtest", "simulation")
 
 
 def missing() -> list[str]:

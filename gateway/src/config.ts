@@ -17,7 +17,33 @@ export interface BaseConfig {
     snapshot_limit: number;
   };
   wire: { host: string; port: number; heartbeat_s: number; missed_heartbeats: number };
+  gateway: GatewayConfig;
 }
+
+// Order execution (M6); config/base.json "gateway", validated against config/schema.json by Python too.
+export interface GatewayConfig {
+  recv_window_ms: number;
+  request_timeout_s: number;
+  rate_soft_fraction: number;
+  rate_cancel_fraction: number;
+  user_data_ping_s: number;
+  user_data_timeout_s: number;
+  reconcile_ack_timeout_s: number;
+  backoff_min_s: number;
+  backoff_max_s: number;
+}
+
+const GATEWAY_KEYS: (keyof GatewayConfig)[] = [
+  'recv_window_ms',
+  'request_timeout_s',
+  'rate_soft_fraction',
+  'rate_cancel_fraction',
+  'user_data_ping_s',
+  'user_data_timeout_s',
+  'reconcile_ack_timeout_s',
+  'backoff_min_s',
+  'backoff_max_s',
+];
 
 export const BASE_CONFIG_URL = new URL('../../config/base.json', import.meta.url);
 
@@ -30,6 +56,16 @@ export function loadBaseConfig(url: URL = BASE_CONFIG_URL): BaseConfig {
   for (const [k, v] of Object.entries(r)) if (!pos(v)) throw new Error(`config/base.json: recorder.${k} invalid`);
   if (!pos(w.port) || !pos(w.heartbeat_s) || !pos(w.missed_heartbeats))
     throw new Error('config/base.json: wire invalid');
+  const g = doc.gateway;
+  if (!g) throw new Error('config/base.json: gateway is required');
+  for (const k of GATEWAY_KEYS) {
+    const v = g[k];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0)
+      throw new Error(`config/base.json: gateway.${k} invalid`);
+  }
+  if (g.rate_soft_fraction > g.rate_cancel_fraction || g.rate_cancel_fraction > 1) {
+    throw new Error('config/base.json: need gateway.rate_soft_fraction <= rate_cancel_fraction <= 1');
+  }
   return doc as BaseConfig;
 }
 

@@ -13,3 +13,8 @@
 {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "cancel_all"}
 {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "market", "clientId": "u-1793600000015-1", "side": "SELL", "qty": "0.002"}
 {"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [], "type": "heartbeat"}
+{"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "replace", "clientId": "q-1793600000016-b", "cancelClientId": "q-1793600000014-b", "side": "BUY", "price": "66991.00", "qty": "0.0001", "postOnly": true}
+{"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "reconcile", "reason": "user-data reconnect", "orders": [{"clientId": "q-1793600000016-b", "exchangeId": "38291750", "side": "BUY", "price": "66991.00", "qty": "0.0001", "filled": "0.00004"}, {"clientId": "web_7ad1", "exchangeId": "38291751", "side": "SELL", "price": "70000.00", "qty": "0.001", "filled": "0"}], "balances": [{"asset": "BTC", "free": "0.01", "locked": "0.0001"}, {"asset": "USDT", "free": "993.3", "locked": "6.7"}]}
+{"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "reconcile", "reason": "startup", "orders": [], "balances": []}
+{"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "reconcile_ack", "keep": ["q-1793600000016-b"]}
+{"v": 1, "ts": 1793600000000, "rts": 1793600000012, "lat": [1000, 2500, 4100], "type": "reconcile_ack", "keep": []}

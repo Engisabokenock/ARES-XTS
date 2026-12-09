@@ -72,7 +72,13 @@ export class ReconnectingStream {
       this.lastMsg = this.now();
       this.handlers.onMessage(String(ev.data), this.lastMsg);
     };
-    ws.onerror = () => ws.close();
+    let failed = false;
+    ws.onerror = () => {
+      // close() on a socket whose handshake failed fires `error` again: close once only.
+      if (failed) return;
+      failed = true;
+      ws.close();
+    };
     ws.onclose = (ev: CloseEvent) => {
       if (this.ws !== ws) return;
       this.ws = null;

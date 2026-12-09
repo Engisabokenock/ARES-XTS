@@ -1,16 +1,22 @@
 // TCP link to the engine (contract 2). The gateway listens on localhost; the
 // engine connects. Rules enforced here:
 //   - every message in or out is validated against the protocol
-//   - clientIds are idempotent: a repeated place is forwarded once, never twice
+//   - clientIds are idempotent: a repeated place (or replace) is forwarded once, never twice
 //   - the gateway never invents an order: only engine messages reach onOrder
 //   - heartbeats both ways; after `missedHeartbeats` silent intervals the
 //     gateway calls onEngineLost (cancel everything) once per silence
+//     (orders/heartbeat.ts holds the rule)
 
 import { createServer, type Server, type Socket } from 'node:net';
 
+import { HeartbeatMonitor } from './orders/heartbeat.ts';
 import { decode, encode, monoNs, ProtocolError, type WireMessage } from './protocol.ts';
 
-export type EngineOrder = Extract<WireMessage, { type: 'place' | 'cancel' | 'cancel_all' | 'market' }>;
+export type EngineOrder = Extract<
+  WireMessage,
+  { type: 'place' | 'replace' | 'cancel' | 'cancel_all' | 'market' | 'reconcile_ack' }
+>;
+const ENGINE_ORDER_TYPES = new Set(['place', 'replace', 'cancel', 'cancel_all', 'market', 'reconcile_ack']);
 
 export interface LinkOptions {
   host: string;
@@ -30,8 +36,7 @@ export class EngineLink {
   private server: Server | null = null;
   private socket: Socket | null = null;
   private buffer = '';
-  private lastFromEngine = 0;
-  private lostSignalled = false;
+  private readonly heart: HeartbeatMonitor;
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly placed = new Set<string>();
   private readonly now: () => number;
@@ -39,6 +44,7 @@ export class EngineLink {
   constructor(private readonly o: LinkOptions) {
     if (!LOOPBACK.has(o.host)) throw new Error('the engine link listens on localhost only');
     this.now = o.now ?? Date.now;
+    this.heart = new HeartbeatMonitor({ intervalMs: o.heartbeatMs, missed: o.missedHeartbeats });
   }
 
   get connected(): boolean {
@@ -81,8 +87,7 @@ export class EngineLink {
     }
     this.socket = sock;
     this.buffer = '';
-    this.lastFromEngine = this.now();
-    this.lostSignalled = false;
+    this.heart.beat(this.now());
     sock.setEncoding('utf8');
     sock.setNoDelay(true);
     sock.on('data', (chunk: string) => this.onData(chunk));
@@ -90,6 +95,7 @@ export class EngineLink {
       if (this.socket === sock) {
         this.socket = null;
         this.signalLost('engine disconnected');
+        this.heart.disarm();
       }
     });
     sock.on('error', () => sock.destroy());
@@ -118,30 +124,26 @@ export class EngineLink {
       this.o.onProtocolError?.(e instanceof ProtocolError ? e.message : String(e), line);
       return;
     }
-    this.lastFromEngine = this.now();
-    this.lostSignalled = false;
+    this.heart.beat(this.now());
     if (msg.type === 'heartbeat') return;
-    if (msg.type === 'place') {
+    if (msg.type === 'place' || msg.type === 'replace' || msg.type === 'market') {
       if (this.placed.has(msg.clientId)) return; // idempotent: already forwarded once
       this.placed.add(msg.clientId);
     }
-    if (msg.type === 'place' || msg.type === 'cancel' || msg.type === 'cancel_all' || msg.type === 'market') {
-      this.o.onOrder(msg);
-    }
+    if (ENGINE_ORDER_TYPES.has(msg.type)) this.o.onOrder(msg as EngineOrder);
   }
 
   private tick(): void {
     if (!this.socket) return;
     const t = this.now();
     this.send({ v: 1, type: 'heartbeat', ts: t, rts: t, lat: [] });
-    if (t - this.lastFromEngine > this.o.missedHeartbeats * this.o.heartbeatMs) {
-      this.signalLost(`no message from the engine for ${this.o.missedHeartbeats} heartbeats`);
-    }
+    if (this.heart.check(t))
+      this.o.onEngineLost(`no message from the engine for ${this.o.missedHeartbeats} heartbeats`);
   }
 
+  // A socket close during a silence that already tripped does not signal twice.
   private signalLost(reason: string): void {
-    if (this.lostSignalled) return;
-    this.lostSignalled = true;
+    if (!this.heart.armed || !this.heart.check(Number.POSITIVE_INFINITY)) return;
     this.o.onEngineLost(reason);
   }
 }

@@ -50,6 +50,13 @@ at each hop). Prices and quantities are decimal strings. Rules:
 - The gateway never invents an order: it only forwards `place`, `cancel`, `cancel_all` and `market` it received.
 - `place` always has `postOnly: true` (quotes are maker-only); `market` is for unwind slices only.
 - Both sides send `heartbeat` every `wire.heartbeat_s` (1 s); after `wire.missed_heartbeats` (3) missed, the gateway cancels everything.
+- `replace` (M6) is Binance's cancel-replace: `clientId` is the new order, `cancelClientId` the resting one. No new order rests unless the old one was cancelled. The engine hears `cancel_ack` for the old order and `order_ack` (or `order_reject`) for the new one. A repeated `clientId` is forwarded once, as for `place`.
+- Reconciliation (M6): at start, after any user-data reconnect and whenever the engine (re)connects, the gateway sends `reconcile`. It carries every open order on the symbol (its `clientId` is whatever the exchange holds and may not match the clientId pattern) and the account balances. The engine answers `reconcile_ack` with the `clientId`s it recognises. The gateway cancels every other open order. If the engine is not connected or does not answer within `gateway.reconcile_ack_timeout_s`, nothing is kept. Outcomes missed while disconnected (fills, by trade id, and cancels) are delivered before `reconcile`, each exactly once.
+- Every engine order gets an answer: `order_ack` or `order_reject` for `place`/`replace`/`market`, and `cancel_ack` for `cancel` (with a reason such as `already closed: filled` or `unknown order` when nothing was resting).
+
+The additions in M6 (`replace`, `reconcile`, `reconcile_ack`) are new message
+types inside `v: 1`. Messages that already existed are unchanged, so a peer
+built before M6 only needs to learn the new types.
 
 Fixtures: `wire_valid.jsonl` (one message per line, every type) and
 `wire_invalid.jsonl` (`{"why", "msg"}` per line, each breaking one rule).

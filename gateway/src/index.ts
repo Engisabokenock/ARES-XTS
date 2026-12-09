@@ -4,9 +4,27 @@
 //   npm run record -- --venue mock --duration-s 60
 //
 // Recording needs no API keys: it only reads public market data.
+//
+//   npm run execute -- --venue testnet --orders on     # engine link + market data + order execution
+//   npm run execute -- --venue mock --orders on        # the same against the in-process mock venue
+//
+// Orders are off unless --orders on (or ARES_ORDERS=on); mainnet orders also need
+// ALLOW_MAINNET_ORDERS=I_UNDERSTAND_REAL_MONEY. Market data and orders always come
+// from the same venue. Keys: BINANCE_<TESTNET|MAINNET>_API_KEY + _API_SECRET
+// (or _PRIVATE_KEY_PEM / _PRIVATE_KEY_FILE for Ed25519), from the environment only.
 
+import { readFileSync } from 'node:fs';
+
+import { VENUES } from './binance/client.ts';
 import { argValue, loadBaseConfig, parseRecordArgs } from './config.ts';
-import { EngineLink } from './engineLink.ts';
+import { EngineLink, type EngineOrder } from './engineLink.ts';
+import { MarketFeed } from './marketFeed.ts';
+import { MockVenue } from './mock/venueServer.ts';
+import { ExecutionGateway } from './orders/executionGateway.ts';
+import { orderPermission } from './orders/permission.ts';
+import { HmacSigner, signerFromEnv } from './orders/signing.ts';
+import { WS_API } from './orders/userDataStream.ts';
+import { fetchDepthSnapshot, type LiveVenue } from './binance/client.ts';
 import { BinanceSource } from './market-data/binanceSource.ts';
 import { MockSource } from './market-data/mockSource.ts';
 import type { MarketSource } from './market-data/source.ts';
@@ -154,6 +172,116 @@ async function record(argv: string[]): Promise<void> {
   process.exitCode = code;
 }
 
+async function execute(argv: string[]): Promise<void> {
+  const base = loadBaseConfig();
+  const venue = argValue(argv, 'venue') ?? process.env.ARES_MARKET_DATA ?? 'mock';
+  if (!['mock', 'testnet', 'mainnet'].includes(venue)) throw new Error(`unknown venue: ${venue}`);
+  const symbol = (argValue(argv, 'symbol') ?? base.symbol).toUpperCase();
+  const perm = orderPermission(venue, argv, process.env);
+  console.log(`execute: ${symbol} on ${venue}; ${perm.why}`);
+  const now = (): number => Date.now();
+
+  let gw: ExecutionGateway | null = null;
+  const link: EngineLink = new EngineLink({
+    host: base.wire.host,
+    port: Number(argValue(argv, 'port') ?? base.wire.port),
+    heartbeatMs: base.wire.heartbeat_s * 1000,
+    missedHeartbeats: base.wire.missed_heartbeats,
+    onOrder: (msg: EngineOrder) => {
+      if (gw) {
+        void gw.handle(msg);
+        return;
+      }
+      // Orders off: answer every request so the engine never waits on the gateway.
+      const t = now();
+      if (msg.type === 'place' || msg.type === 'replace' || msg.type === 'market') {
+        link.send({ v: 1, ts: t, rts: t, lat: [], type: 'order_reject', clientId: msg.clientId, reason: perm.why });
+      } else if (msg.type === 'cancel') {
+        link.send({
+          v: 1,
+          ts: t,
+          rts: t,
+          lat: [],
+          type: 'cancel_ack',
+          clientId: msg.clientId,
+          reason: 'unknown order',
+        });
+      }
+    },
+    onEngineLost: (reason) => {
+      console.error(`engine lost: ${reason}`);
+      if (gw) void gw.engineLost(reason);
+    },
+    onConnect: () => {
+      console.log('engine connected');
+      if (gw) void gw.engineConnected();
+    },
+    onProtocolError: (err) => console.error(`protocol error from the engine: ${err}`),
+  });
+
+  let mock: MockVenue | null = null;
+  const feed = new MarketFeed({
+    venue,
+    symbol,
+    fetchSnapshot: () =>
+      mock ? mock.source.fetchSnapshot() : fetchDepthSnapshot(venue as LiveVenue, symbol, base.recorder.snapshot_limit),
+    send: (m) => void link.send(m),
+    log: (m) => console.error(m),
+  });
+  let source: BinanceSource | null = null;
+  let restUrl: string;
+  let wsUrl: string;
+  if (venue === 'mock') {
+    mock = new MockVenue({ apiKey: 'mock-key', apiSecret: 'mock-secret', symbol, stepMs: 100, market: feed });
+    ({ restUrl, wsUrl } = await mock.start());
+  } else {
+    restUrl = VENUES[venue as LiveVenue].rest;
+    wsUrl = WS_API[venue as LiveVenue];
+    source = new BinanceSource(
+      venue as LiveVenue,
+      symbol,
+      {
+        watchdogMs: base.recorder.watchdog_s * 1000,
+        minBackoffMs: base.recorder.backoff_min_s * 1000,
+        maxBackoffMs: base.recorder.backoff_max_s * 1000,
+      },
+      base.recorder.snapshot_limit,
+    );
+  }
+
+  const port = await link.start();
+  console.log(`engine link listening on ${base.wire.host}:${port}`);
+  if (perm.allowed) {
+    const signer =
+      venue === 'mock'
+        ? new HmacSigner('mock-key', 'mock-secret')
+        : signerFromEnv(`BINANCE_${venue.toUpperCase()}`, process.env, (p) => readFileSync(p, 'utf8'));
+    gw = new ExecutionGateway({
+      symbol,
+      restUrl,
+      wsUrl,
+      signer,
+      cfg: base.gateway,
+      toEngine: (m) => link.send(m),
+      log: (m) => console.log(`[orders] ${m}`),
+    });
+    const report = await gw.start();
+    console.log(`orders ready: ${report.open} open at start, ${report.cancelled.length} cancelled`);
+  }
+  source?.start(feed);
+
+  await new Promise<void>((resolve) => {
+    process.once('SIGINT', resolve);
+    process.once('SIGTERM', resolve);
+  });
+  console.log('stopping: cancelling open orders');
+  feed.stop();
+  source?.stop();
+  if (gw) await gw.stop(true);
+  await link.stop();
+  if (mock) await mock.stop();
+}
+
 const [command, ...rest] = process.argv.slice(2);
 const fail = (err: unknown): void => {
   console.error(err);
@@ -161,13 +289,16 @@ const fail = (err: unknown): void => {
 };
 if (command === 'record') {
   record(rest).catch(fail);
+} else if (command === 'execute') {
+  execute(rest).catch(fail);
 } else if (command === 'link-selftest') {
   linkSelftest(rest).catch(fail);
 } else {
   console.log(
     'usage: tsx src/index.ts record [--venue mock|testnet|mainnet] [--symbol BTCUSDT] [--out DIR] [--duration-s N]\n' +
       '         [--flush-s 60] [--checkpoint-s 600] [--exit-if-silent-s 300]\n' +
-      '         mock only: [--fast] [--seed N] [--start-ms MS] [--drop-steps 400,900]',
+      '         mock only: [--fast] [--seed N] [--start-ms MS] [--drop-steps 400,900]\n' +
+      '       tsx src/index.ts execute [--venue mock|testnet|mainnet] [--orders on] [--symbol BTCUSDT] [--port N]',
   );
   process.exitCode = command ? 1 : 0;
 }

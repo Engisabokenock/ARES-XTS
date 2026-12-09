@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "record": "tsx src/index.ts record",
+    "execute": "tsx src/index.ts execute",
+    "roundtrips": "tsx src/tools/roundTrips.ts",
     "test": "tsx --test src/tests/*.test.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src && prettier --check src",

@@ -38,5 +38,16 @@
     "checkpoint_levels": 100
   },
   "dashboard": { "host": "127.0.0.1", "port": 8787, "stream_hz": 2 },
-  "wire": { "host": "127.0.0.1", "port": 9876, "heartbeat_s": 1, "missed_heartbeats": 3 }
+  "wire": { "host": "127.0.0.1", "port": 9876, "heartbeat_s": 1, "missed_heartbeats": 3 },
+  "gateway": {
+    "recv_window_ms": 5000,
+    "request_timeout_s": 10,
+    "rate_soft_fraction": 0.8,
+    "rate_cancel_fraction": 0.95,
+    "user_data_ping_s": 30,
+    "user_data_timeout_s": 10,
+    "reconcile_ack_timeout_s": 3,
+    "backoff_min_s": 1,
+    "backoff_max_s": 30
+  }
 }
