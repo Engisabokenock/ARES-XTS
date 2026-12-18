@@ -406,6 +406,8 @@ test('engine silent for three heartbeats: every open order is cancelled; on retu
     await engine.until(() => venue.engine.orderCount() === 1, 2000, 'place over the link');
     // The engine goes quiet (socket open, no heartbeats).
     await engine.until(() => venue.engine.orderCount() === 0, 2000, 'cancel-all on silence');
+    // The venue empties its book before the cancel confirmation reaches the gateway: wait for the ack.
+    await engine.until(() => engine.of('cancel_ack', a).length >= 1, 2000, 'cancel_ack on silence');
     assert.equal(engine.of('cancel_ack', a).length, 1);
     sock.destroy();
   } finally {

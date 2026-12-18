@@ -40,3 +40,10 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = ["ares.core.*", "ares.live.*", "ares.control.*"]
 strict = true
+
+# Modules the strict ones import (ares.live.regime_stream uses ares.models): their types
+# are still used, but mypy 2.x applies the strict flags to them too, so their own errors are
+# not reported here.
+[[tool.mypy.overrides]]
+module = ["ares.models.*", "ares.data.*"]
+follow_imports = "silent"
