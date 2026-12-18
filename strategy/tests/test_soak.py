@@ -52,8 +52,18 @@ def test_memory_verdict_on_a_short_run_judges_the_rise_not_the_slope():
 @pytest.mark.slow
 @pytest.mark.skipif(shutil.which("node") is None or not TSX.exists(), reason="node or gateway dependencies missing")
 def test_short_soak_keeps_memory_flat_and_misses_no_heartbeat(tmp_path):
+    # Small gateway caches (finished orders, mock venue history) so they fill during the
+    # 90 s warm-up: at their defaults (1 h, 20,000) they would still be growing at the end.
     rep = run_soak(
-        180.0, sample_s=5.0, mock_step_ms=10, kill_every_s=45.0, health_every_s=80.0, warmup_frac=0.5, log_dir=tmp_path
+        180.0,
+        sample_s=5.0,
+        mock_step_ms=10,
+        kill_every_s=45.0,
+        health_every_s=80.0,
+        warmup_frac=0.5,
+        log_dir=tmp_path,
+        order_retain_s=20.0,
+        mock_history=500,
     )
     assert not rep.errors, rep.errors
     assert rep.heartbeats["ok"], rep.heartbeats
